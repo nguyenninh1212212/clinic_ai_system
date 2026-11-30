@@ -1,0 +1,170 @@
+import asyncio
+import base64
+import mimetypes
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+from openai import AsyncOpenAI
+
+from app.core.config import get_settings
+
+
+class AIProvider:
+    """Routes model calls to explicitly configured cloud or local OpenAI-compatible endpoints."""
+
+    def __init__(self) -> None:
+        self.settings = get_settings()
+        self._bge_model = None
+        cloud_key = self.settings.openai_api_key.get_secret_value().strip() if self.settings.openai_api_key else ""
+        local_key = self.settings.local_api_key.get_secret_value().strip() if self.settings.local_api_key else "local-dev"
+        self.cloud_client = (AsyncOpenAI(api_key=cloud_key, base_url=self.settings.openai_base_url)
+                             if cloud_key else None)
+        self.local_client = (AsyncOpenAI(api_key=local_key, base_url=self.settings.local_base_url)
+                             if self.settings.local_base_url.strip() else None)
+
+    def client_for(self, provider_name: str | None = None) -> AsyncOpenAI | None:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        if selected == "cloud":
+            return self.cloud_client
+        if selected == "local":
+            return self.local_client
+        raise ValueError("provider must be 'cloud' or 'local'")
+
+    def model_for(self, capability: str, provider_name: str | None = None) -> str:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        if selected == "cloud":
+            return self.settings.vision_model if capability == "vision" else self.settings.llm_model
+        if selected == "local":
+            return self.settings.local_vision_model if capability == "vision" else self.settings.local_llm_model
+        raise ValueError("provider must be 'cloud' or 'local'")
+
+    def _require_cloud_disclosure(self, provider_name: str) -> None:
+        if provider_name == "cloud" and not self.settings.allow_external_phi:
+            raise PermissionError("External AI data sharing is disabled by deployment policy")
+
+    async def generate(self, messages: list[dict[str, str]], provider_name: str | None = None) -> tuple[str, str]:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            if selected == "cloud":
+                return "AI provider is not configured. Set OPENAI_API_KEY to enable cloud model responses.", "unconfigured"
+            raise RuntimeError("Local model endpoint is not configured; set LOCAL_BASE_URL")
+        self._require_cloud_disclosure(selected)
+        model = self.model_for("llm", selected)
+        response = await client.chat.completions.create(model=model, messages=messages)
+        return response.choices[0].message.content or "", f"{selected}:{model}"
+
+    async def stream(self, messages: list[dict[str, str]],
+                     provider_name: str | None = None) -> AsyncIterator[tuple[str, str]]:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            if selected == "cloud":
+                yield "AI provider is not configured. Set OPENAI_API_KEY to enable cloud model responses.", "unconfigured"
+                return
+            raise RuntimeError("Local model endpoint is not configured; set LOCAL_BASE_URL")
+        self._require_cloud_disclosure(selected)
+        model = self.model_for("llm", selected)
+        response = await client.chat.completions.create(model=model, messages=messages, stream=True)
+        async for part in response:
+            delta = part.choices[0].delta.content
+            if delta:
+                yield delta, f"{selected}:{model}"
+
+    @property
+    def can_embed(self) -> bool:
+        embedding_provider = self.settings.embedding_provider.lower()
+        if embedding_provider == "bge_m3":
+            return True
+        if embedding_provider == "local":
+            return self.local_client is not None
+        return bool(self.cloud_client and self.settings.allow_external_phi)
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        embedding_provider = self.settings.embedding_provider.lower()
+        if embedding_provider == "bge_m3":
+            return await asyncio.to_thread(self._embed_bge_m3, texts)
+        if embedding_provider == "local":
+            client = self.local_client
+            model = self.settings.local_endpoint_embedding_model
+        else:
+            client = self.cloud_client
+            model = self.settings.embedding_model
+            if not self.settings.allow_external_phi:
+                raise PermissionError("External AI data sharing is disabled by deployment policy")
+        if not client:
+            return []
+        vectors = []
+        for offset in range(0, len(texts), 64):
+            kwargs = {"model": model, "input": texts[offset:offset + 64]}
+            if embedding_provider != "local":
+                kwargs["dimensions"] = self.settings.embedding_dimensions
+            result = await client.embeddings.create(**kwargs)
+            vectors.extend(item.embedding for item in result.data)
+        return vectors
+
+    def _embed_bge_m3(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if self._bge_model is None:
+            try:
+                from FlagEmbedding import BGEM3FlagModel
+            except ImportError as exc:
+                raise RuntimeError("Install requirements-ml.txt and configure the local BGE-M3 model") from exc
+            self._bge_model = BGEM3FlagModel(self.settings.local_embedding_model, use_fp16=False)
+        encoded = self._bge_model.encode(texts, batch_size=16, max_length=8192)
+        return encoded["dense_vecs"].tolist()
+
+    async def embed_text(self, text: str) -> list[float]:
+        vectors = await self.embed([text])
+        return vectors[0] if vectors else []
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self.embed(texts)
+
+    async def tool_call(self, messages: list[dict[str, str]], tools: list[dict],
+                        provider_name: str | None = None) -> dict:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            return {"status": "unconfigured", "tool_calls": []}
+        self._require_cloud_disclosure(selected)
+        model = self.model_for("llm", selected)
+        result = await client.chat.completions.create(model=model, messages=messages, tools=tools,
+                                                     tool_choice="auto")
+        message = result.choices[0].message
+        return {"content": message.content, "tool_calls": [call.model_dump() for call in message.tool_calls or []],
+                "model": f"{selected}:{model}"}
+
+    async def health_check(self, provider_name: str | None = None) -> bool:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            return False
+        try:
+            await client.models.list()
+            return True
+        except Exception:
+            return False
+
+    async def analyze_image(self, path: str, prompt: str,
+                            provider_name: str | None = None) -> tuple[str, str]:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            raise RuntimeError(f"The {selected} vision endpoint is not configured")
+        self._require_cloud_disclosure(selected)
+        image = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+        mime_type = mimetypes.guess_type(path)[0] or "image/jpeg"
+        model = self.model_for("vision", selected)
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image}"}},
+            ]}],
+        )
+        return response.choices[0].message.content or "", f"{selected}:{model}"
+
+
+provider = AIProvider()

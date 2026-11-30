@@ -1,0 +1,37 @@
+import re
+
+from app.core.config import get_settings
+
+
+class HybridReranker:
+    """Deterministic lexical reranker for semantic candidates; replaceable by BGE cross-encoder."""
+
+    def __init__(self) -> None:
+        self._model = None
+        self._model_name = ""
+
+    def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
+        model_name = get_settings().reranker_model.strip()
+        if model_name:
+            try:
+                from sentence_transformers import CrossEncoder
+            except ImportError as exc:
+                raise RuntimeError("Install requirements-ml.txt to use the configured cross-encoder reranker") from exc
+            if self._model is None or self._model_name != model_name:
+                self._model = CrossEncoder(model_name)
+                self._model_name = model_name
+            scores = self._model.predict([(query, item.get("text", "")) for item in candidates])
+            ranked = [{**item, "score": float(score)} for item, score in zip(candidates, scores)]
+            return sorted(ranked, key=lambda item: item["score"], reverse=True)[:top_k]
+        terms = set(re.findall(r"[\w-]{3,}", query.lower()))
+        ranked = []
+        for item in candidates:
+            text = item.get("text", "").lower()
+            lexical = sum(term in text for term in terms) / max(1, len(terms))
+            semantic = float(item.get("semantic_score", 0.0))
+            score = 0.75 * semantic + 0.25 * lexical
+            ranked.append({**item, "score": round(score, 4)})
+        return sorted(ranked, key=lambda item: item["score"], reverse=True)[:top_k]
+
+
+reranker = HybridReranker()

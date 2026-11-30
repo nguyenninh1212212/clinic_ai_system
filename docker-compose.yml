@@ -1,0 +1,105 @@
+x-app-environment: &app-environment
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-healthcare}:${POSTGRES_PASSWORD:-healthcare}@db:5432/${POSTGRES_DB:-healthcare}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+  JWT_SECRET: ${JWT_SECRET:-development-only-change-me-before-deployment}
+  DOCTOR_INVITE_CODE: ${DOCTOR_INVITE_CODE:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+  LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+  VISION_MODEL: ${VISION_MODEL:-gpt-4o-mini}
+  DEFAULT_MODEL_PROVIDER: ${DEFAULT_MODEL_PROVIDER:-cloud}
+  LOCAL_BASE_URL: ${LOCAL_BASE_URL:-}
+  LOCAL_API_KEY: ${LOCAL_API_KEY:-local-dev}
+  LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen2.5:7b}
+  LOCAL_VISION_MODEL: ${LOCAL_VISION_MODEL:-llava:7b}
+  LOCAL_ENDPOINT_EMBEDDING_MODEL: ${LOCAL_ENDPOINT_EMBEDDING_MODEL:-mxbai-embed-large}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-cloud}
+  LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-BAAI/bge-m3}
+  EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+  RERANKER_MODEL: ${RERANKER_MODEL:-}
+  ALLOW_EXTERNAL_PHI: ${ALLOW_EXTERNAL_PHI:-false}
+  TESSERACT_CMD: tesseract
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-20971520}
+  CLINIC_TIMEZONE: ${CLINIC_TIMEZONE:-Asia/Ho_Chi_Minh}
+  YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-}
+  UPLOAD_DIRECTORY: /srv/app/data/uploads
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-healthcare-documents}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  RABBITMQ_URL: amqp://healthcare:${RABBITMQ_PASSWORD:-healthcare}@rabbitmq:5672/
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-healthcare}
+      POSTGRES_USER: ${POSTGRES_USER:-healthcare}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-healthcare}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-healthcare} -d ${POSTGRES_DB:-healthcare}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: healthcare
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-healthcare}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  migrate:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-healthcare}:${POSTGRES_PASSWORD:-healthcare}@db:5432/${POSTGRES_DB:-healthcare}
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: .
+    environment: *app-environment
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploaded_files:/srv/app/data/uploads
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    build: .
+    environment: *app-environment
+    command: ["python", "-m", "app.worker"]
+    volumes:
+      - uploaded_files:/srv/app/data/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  uploaded_files:
+  rabbitmq_data:

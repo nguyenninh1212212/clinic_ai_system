@@ -1,0 +1,68 @@
+# Healthcare AI Platform
+
+One modular FastAPI backend serves patient and doctor clients through the same Chat, RAG, OCR/Document, and Vision services. Role-specific prompt/context builders sit on top of shared services; API dependencies and database filters enforce access. Appointment scheduling is included.
+
+## Implemented
+
+- Patient signup, invited doctor signup, Argon2 password hashing, short lived JWT access tokens, rotating/revocable refresh tokens, role checks, and administrator verification for doctors.
+- Patient-owned records, explicit sharing, doctor-patient relationships, document-level checks, audit events, upload validation, and a configurable external AI data-sharing gate.
+- Shared patient/doctor chat with persisted conversations and server-sent event streaming; optional authorized RAG context and source references.
+- PostgreSQL/pgvector knowledge bases, chunking, embeddings, vector retrieval, lexical reranking, keyword fallback, and authorization filtering before retrieval.
+- PDF, scanned PDF, DOCX, PNG, and JPEG document ingestion. OCR uses local Tesseract; extracted fields include dates and numeric observations with confidence and review status. Doctor corrections are stored as separate review history.
+- Vision descriptions through an OpenAI-compatible multimodal endpoint and optional local YOLO object detection. All results are preliminary and require human review.
+- Recurring doctor availability, patient appointment requests, 30-minute slot validation, collision checks, doctor acceptance/decline, and cancellation.
+- Administrator-managed staff accounts and appointment assignment; assigned staff can view their work queue and check patients in.
+- Alembic schema migration, Docker Compose for PostgreSQL, RabbitMQ, API and durable document worker, local or S3/MinIO-compatible object storage, JSON logs, and request audit records.
+
+See [docs/architecture.md](docs/architecture.md) for the target schema, provider boundaries, access policy, and implemented scope.
+
+## Start with Docker
+
+1. Copy `.env.example` to `.env` and set a unique `JWT_SECRET` (at least 32 random characters). Configure a doctor invite code if doctors will register.
+2. Start the stack: `docker compose up --build`.
+3. The API is at `http://localhost:8000`, docs at `http://localhost:8000/docs`, health at `/api/v1/health`.
+
+Compose runs the Alembic migration before the API/worker. PostgreSQL and RabbitMQ data persist in Docker volumes. Local document files share a volume between API and worker. The default database and RabbitMQ credentials are development-only.
+
+## Run locally on Windows
+
+```powershell
+Copy-Item .env.example .env
+docker compose up -d db rabbitmq
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\alembic.exe upgrade head
+.venv\Scripts\uvicorn.exe app.main:app --reload
+```
+
+To run durable document processing locally, set `RABBITMQ_URL=amqp://healthcare:healthcare@localhost:5672/` in `.env` and start a second terminal with `.venv\Scripts\python.exe -m app.worker`. Without RabbitMQ, uploads use FastAPI's in-process background task for development.
+
+For local image OCR, install Tesseract and set `TESSERACT_CMD` to its executable path. Docker installs Tesseract automatically.
+
+## First administrator and doctor onboarding
+
+Provision an initial administrator from the project directory after the database is migrated:
+
+```powershell
+$env:ADMIN_EMAIL = "admin@example.com"
+$env:ADMIN_PASSWORD = "use-a-unique-password-at-least-12-chars"
+.venv\Scripts\python.exe scripts\create_admin.py
+```
+
+Set `DOCTOR_INVITE_CODE` before doctor signup. Doctor accounts remain blocked from protected APIs until an administrator verifies the submitted license through `POST /api/v1/admin/doctors/{doctor_id}/verify`. An admin can then establish a doctor-patient relationship. Doctors configure weekly availability through `PUT /api/v1/appointments/availability`; patients list doctors and available slots before booking.
+
+## AI and sensitive data configuration
+
+Cloud and local chat/vision providers are independently configured and selectable per call. Configure `OPENAI_API_KEY`, `LLM_MODEL`, and `VISION_MODEL` for cloud. For an OpenAI-compatible local server (such as Ollama or LM Studio), set `LOCAL_BASE_URL` (inside Docker Desktop on Windows, commonly `http://host.docker.internal:11434/v1`), `LOCAL_API_KEY`, `LOCAL_LLM_MODEL`, and `LOCAL_VISION_MODEL`. Then call `POST /api/v1/chat` with `{"message":"...","provider":"local"}` or `{"message":"...","provider":"cloud"}`. Vision accepts the same choice as `?provider=local|cloud`; `GET /api/v1/ai/providers` reports configured choices and models. Leave `DEFAULT_MODEL_PROVIDER` to choose the default when a request omits `provider`.
+
+`ALLOW_EXTERNAL_PHI` defaults to `false`; cloud generation, embeddings, and image analysis are blocked until the deployment explicitly enables external data sharing. Local endpoints are not subject to that cloud gate. Review applicable consent, contract, and privacy requirements before enabling cloud calls. This is a deployment-wide switch, not a per-patient consent workflow. Embeddings are selected separately with `EMBEDDING_PROVIDER=cloud|local|bge_m3`; keep the same embedding model for indexing and querying because vectors from different models cannot safely be mixed. The vector column requires 1024 dimensions. For local BGE-M3 embeddings, install `requirements-ml.txt` and configure `LOCAL_EMBEDDING_MODEL`.
+
+Set `STORAGE_BACKEND=s3`, `S3_ENDPOINT_URL`, `S3_BUCKET`, credentials, and region to use S3 or MinIO. The bucket must be provisioned with least privilege and encryption. Local filesystem storage is for development. Set `YOLO_MODEL_PATH` and install `ultralytics` separately to enable local object detection (`pip install ultralytics`); use reviewed weights. General multimodal image description is not a validated clinical imaging model.
+
+## Tests and migrations
+
+Run unit/API contract checks with `.venv\Scripts\python.exe -m pytest -q`. Compile and inspect migrations with `.venv\Scripts\python.exe -m compileall -q app alembic scripts tests` and `.venv\Scripts\alembic.exe history`. Apply migrations with `alembic upgrade head`.
+
+## Deployment limits
+
+The project now has a working backend foundation and extensible workflows, but it is not a clinical-certified system. OCR structured fields are heuristic and must be checked. Vision does not provide validated clinical diagnosis. In-memory authentication throttling must be supplemented by a gateway/Redis limiter in multi-worker deployments. Configure TLS, backups, retention, secrets, database/object storage encryption, monitoring, and organization-specific authorization before production use with real patient data.
