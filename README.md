@@ -6,7 +6,7 @@ One modular FastAPI backend serves patient and doctor clients through the same C
 
 - Patient signup, invited doctor signup, Argon2 password hashing, short lived JWT access tokens, rotating/revocable refresh tokens, role checks, and administrator verification for doctors.
 - Patient-owned records, explicit sharing, doctor-patient relationships, document-level checks, audit events, upload validation, and a configurable external AI data-sharing gate.
-- Shared patient/doctor chat with persisted conversations and server-sent event streaming; optional authorized RAG context and source references.
+- Shared patient/doctor chat with persisted conversations and server-sent event streaming; optional authorized RAG context and source references. Patient chat also returns preliminary structured urgency, reported symptoms, next steps, an exact active clinic specialty match, and up to three active doctors when appropriate.
 - PostgreSQL/pgvector knowledge bases, chunking, embeddings, vector retrieval, lexical reranking, keyword fallback, and authorization filtering before retrieval.
 - PDF, scanned PDF, DOCX, PNG, and JPEG document ingestion. OCR uses local Tesseract; extracted fields include dates and numeric observations with confidence and review status. Doctor corrections are stored as separate review history.
 - Vision descriptions through an OpenAI-compatible multimodal endpoint and optional local YOLO object detection. All results are preliminary and require human review.
@@ -32,7 +32,7 @@ docker compose up -d db rabbitmq
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\alembic.exe upgrade head
-.venv\Scripts\uvicorn.exe app.main:app --reload
+.venv\Scripts\python.exe -m app.run
 ```
 
 To run durable document processing locally, set `RABBITMQ_URL=amqp://healthcare:healthcare@localhost:5672/` in `.env` and start a second terminal with `.venv\Scripts\python.exe -m app.worker`. Without RabbitMQ, uploads use FastAPI's in-process background task for development.
@@ -50,6 +50,10 @@ $env:ADMIN_PASSWORD = "use-a-unique-password-at-least-12-chars"
 ```
 
 Set `DOCTOR_INVITE_CODE` before doctor signup. Doctor accounts remain blocked from protected APIs until an administrator verifies the submitted license through `POST /api/v1/admin/doctors/{doctor_id}/verify`. An admin can then establish a doctor-patient relationship. Doctors configure weekly availability through `PUT /api/v1/appointments/availability`; patients list doctors and available slots before booking.
+
+## Integrate with a primary backend
+
+The AI module can accept the primary backend's HS256 access JWT. Set the same strong `JWT_SECRET` in both services. The backend issues tokens with issuer `clinic-auth`, `sub`/`id`, `accountType`, `authVersion`, and `tokenUse=ACCESS`; the AI module accepts those access-token claims. Before forwarding a user's JWT, the primary backend must synchronize that user with `PUT /api/v1/internal/users/{user_id}` using the `X-Service-Token` header, whose value must match this module's `USER_SYNC_SECRET`. Send the login user's `email`, `fullName`, and `role`, plus `accountType` and `authVersion` from the access token. The sync route also accepts snake_case field names. Map patient accounts through `accountType=PATIENT`; backend roles `ADMIN`/`SUPER_ADMIN` map to module `ADMIN`, and `MANAGER`/`STAFF` map to module `STAFF`. Keep the UUID stable and synchronize `authVersion` whenever it changes so revoked access tokens stop working. Backend doctor accounts are treated as verified by default; override `doctor_verification_status` when needed. The sync endpoint never accepts or stores the user's password. Use a separate random `USER_SYNC_SECRET`, and do not expose it to clients.
 
 ## AI and sensitive data configuration
 

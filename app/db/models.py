@@ -24,8 +24,13 @@ class User(TimestampMixin, Base):
     full_name: Mapped[str] = mapped_column(String(200))
     password_hash: Mapped[str] = mapped_column(String(512))
     role: Mapped[str] = mapped_column(String(20), default="PATIENT", index=True)
+    staff_category: Mapped[str] = mapped_column(String(30), default="MEDICAL_STAFF", server_default="MEDICAL_STAFF")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0)
+
+    @property
+    def is_doctor(self) -> bool:
+        return self.role == "STAFF" and self.staff_category == "DOCTOR"
 
 
 class PatientProfile(TimestampMixin, Base):

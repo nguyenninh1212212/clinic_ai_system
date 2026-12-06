@@ -4,6 +4,7 @@ x-app-environment: &app-environment
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
   JWT_SECRET: ${JWT_SECRET:-development-only-change-me-before-deployment}
+  USER_SYNC_SECRET: ${USER_SYNC_SECRET:-}
   DOCTOR_INVITE_CODE: ${DOCTOR_INVITE_CODE:-}
   OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
@@ -12,8 +13,8 @@ x-app-environment: &app-environment
   DEFAULT_MODEL_PROVIDER: ${DEFAULT_MODEL_PROVIDER:-cloud}
   LOCAL_BASE_URL: ${LOCAL_BASE_URL:-}
   LOCAL_API_KEY: ${LOCAL_API_KEY:-local-dev}
-  LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-qwen2.5:7b}
-  LOCAL_VISION_MODEL: ${LOCAL_VISION_MODEL:-llava:7b}
+  LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-gemma4:e4b}
+  LOCAL_VISION_MODEL: ${LOCAL_VISION_MODEL:-gemma4:e4b}
   LOCAL_ENDPOINT_EMBEDDING_MODEL: ${LOCAL_ENDPOINT_EMBEDDING_MODEL:-mxbai-embed-large}
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
   EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-cloud}
@@ -75,12 +76,15 @@ services:
 
   api:
     build: .
-    environment: *app-environment
+    environment:
+      <<: *app-environment
+      HOST: 0.0.0.0
+      PORT: 8000
     ports:
       - "8000:8000"
     volumes:
       - uploaded_files:/srv/app/data/uploads
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["python", "-m", "app.run"]
     depends_on:
       migrate:
         condition: service_completed_successfully

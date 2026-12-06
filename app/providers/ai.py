@@ -47,7 +47,7 @@ class AIProvider:
         client = self.client_for(selected)
         if not client:
             if selected == "cloud":
-                return "AI provider is not configured. Set OPENAI_API_KEY to enable cloud model responses.", "unconfigured"
+                raise RuntimeError("Cloud AI provider is not configured; set OPENAI_API_KEY or select the local provider")
             raise RuntimeError("Local model endpoint is not configured; set LOCAL_BASE_URL")
         self._require_cloud_disclosure(selected)
         model = self.model_for("llm", selected)
@@ -60,8 +60,7 @@ class AIProvider:
         client = self.client_for(selected)
         if not client:
             if selected == "cloud":
-                yield "AI provider is not configured. Set OPENAI_API_KEY to enable cloud model responses.", "unconfigured"
-                return
+                raise RuntimeError("Cloud AI provider is not configured; set OPENAI_API_KEY or select the local provider")
             raise RuntimeError("Local model endpoint is not configured; set LOCAL_BASE_URL")
         self._require_cloud_disclosure(selected)
         model = self.model_for("llm", selected)

@@ -33,10 +33,11 @@ async def rag_query(body: RagRequest, user: User = Depends(current_user),
 @router.post("/knowledge-bases", status_code=201)
 async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(current_user),
                                 session: AsyncSession = Depends(get_session)):
-    if user.role not in {"DOCTOR", "ADMIN"}:
+    is_doctor = user.role == "STAFF" and user.staff_category == "DOCTOR"
+    if not is_doctor and user.role != "ADMIN":
         raise HTTPException(403, "Only doctors and admins can create knowledge bases")
     allowed = {"PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"}
-    if body.visibility not in allowed or (user.role == "DOCTOR" and body.visibility not in {"DOCTOR_INTERNAL"}):
+    if body.visibility not in allowed or (is_doctor and body.visibility not in {"DOCTOR_INTERNAL"}):
         raise HTTPException(400, "Invalid or unauthorized knowledge-base visibility")
     kb = KnowledgeBase(name=body.name.strip(), visibility=body.visibility,
                        owner_id=None if body.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} else user.id)
@@ -49,7 +50,7 @@ async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(
 async def list_knowledge_bases(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     if user.role == "PATIENT":
         allowed = ["PUBLIC", "APPROVED"]
-    elif user.role == "DOCTOR":
+    elif user.role == "STAFF" and user.staff_category == "DOCTOR":
         allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]
     else:
         allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]

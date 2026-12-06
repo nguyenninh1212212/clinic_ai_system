@@ -24,7 +24,7 @@ _detector = None
 async def analyze_image(document_id: UUID, user: User = Depends(current_user),
                         session: AsyncSession = Depends(get_session),
                         model_provider: Literal["cloud", "local"] | None = Query(default=None, alias="provider")):
-    if user.role not in {"PATIENT", "DOCTOR", "ADMIN"}:
+    if user.role not in {"PATIENT", "ADMIN"} and not user.is_doctor:
         raise HTTPException(403, "Vision access is not enabled for this role")
     document = await get_authorized_document(session, user, document_id)
     if Path(document.filename).suffix.lower() not in IMAGE_TYPES:
@@ -71,7 +71,7 @@ async def get_vision_result(result_id: UUID, user: User = Depends(current_user),
     if not result:
         raise HTTPException(404, "Result not found")
     await get_authorized_document(session, user, result.document_id)
-    if result.requester_id != user.id and user.role not in {"DOCTOR", "ADMIN"}:
+    if result.requester_id != user.id and not user.is_doctor and user.role != "ADMIN":
         raise HTTPException(403, "Result access denied")
     return {"success": True, "data": {"result": result.result_json, "model": result.model_name,
             "status": result.status, "professional_review_required": True}, "metadata": {}}

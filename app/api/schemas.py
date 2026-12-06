@@ -19,6 +19,7 @@ class UserPublic(BaseModel):
     email: str
     full_name: str
     role: str
+    staff_category: str = "MEDICAL_STAFF"
 
 
 class LoginRequest(BaseModel):
@@ -40,6 +41,9 @@ class ChatRequest(BaseModel):
     patient_id: UUID | None = None
     use_rag: bool = True
     provider: Literal["cloud", "local"] | None = None
+    available_specialties: list[str] = Field(default_factory=list, max_length=100)
+    document_ids: list[UUID] = Field(default_factory=list, max_length=5)
+    authorized_context: str | None = Field(default=None, max_length=24000)
 
 
 class RagRequest(BaseModel):

@@ -1,8 +1,9 @@
 import json
+import secrets
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,38 +14,61 @@ from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
 from app.db.session import SessionFactory, get_session
 from app.modules.chat import prepare_chat, sources_for
+from app.modules.triage import classify_patient_message
 from app.providers.ai import provider
 
 router = APIRouter(tags=["chat"])
 logger = structlog.get_logger(__name__)
 
 
+def verify_authorized_context(body: ChatRequest, service_token: str | None) -> None:
+    if not body.authorized_context:
+        return
+    configured = get_settings().user_sync_secret
+    expected = configured.get_secret_value().strip() if configured else ""
+    if not expected or not secrets.compare_digest(service_token or "", expected):
+        raise HTTPException(403, "Verified record context must come from the clinic backend")
+
+
 @router.post("/chat")
-async def chat(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+async def chat(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
+               service_token: str | None = Header(default=None, alias="X-Service-Token")):
     try:
+        verify_authorized_context(body, service_token)
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
-                                                              body.conversation_id, body.patient_id, body.use_rag)
+                                                              body.conversation_id, body.patient_id, body.use_rag,
+                                                              body.document_ids, body.authorized_context)
         answer, model = await provider.generate(messages, body.provider)
+        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.exception("chat_provider_failed", error_type=type(exc).__name__)
-        raise HTTPException(502, "AI provider request failed")
+        logger.exception("chat_provider_failed", error_type=type(exc).__name__, provider=body.provider or get_settings().default_model_provider)
+        detail = f"AI provider request failed ({type(exc).__name__}): {str(exc)[:500]}" if get_settings().environment == "development" else "AI provider request failed"
+        raise HTTPException(502, detail)
     session.add(Message(conversation_id=conversation_id, role="assistant", content=answer,
-                        metadata_json={"model": model, "sources": sources_for(hits), "ai_generated": True}))
+                        metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
+                                       "ai_generated": True}))
     await session.commit()
     return {"success": True, "data": {"conversation_id": str(conversation_id), "answer": answer,
-            "disclaimer": "AI-generated information; not a diagnosis or substitute for professional care."},
-            "metadata": {"model": model, "sources": sources_for(hits)}}
+            "disclaimer": "AI-generated information; not a diagnosis or substitute for professional care.",
+            "triage": triage},
+            "metadata": {"model": model, "sources": sources_for(hits), "triage": triage}}
 
 
 @router.post("/chat/stream")
-async def chat_stream(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+async def chat_stream(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
+                      service_token: str | None = Header(default=None, alias="X-Service-Token")):
     try:
+        verify_authorized_context(body, service_token)
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
-                                                              body.conversation_id, body.patient_id, body.use_rag)
+                                                              body.conversation_id, body.patient_id, body.use_rag,
+                                                              body.document_ids, body.authorized_context)
+        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     owner_id = user.id
@@ -64,13 +88,15 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
             return
         except Exception as exc:
             logger.exception("chat_stream_failed", error_type=type(exc).__name__)
-            yield f"event: error\ndata: {json.dumps({'code': 'AI_PROVIDER_ERROR'})}\n\n"
+            detail = f"{type(exc).__name__}: {str(exc)[:500]}" if get_settings().environment == "development" else "AI provider request failed"
+            yield f"event: error\ndata: {json.dumps({'code': 'AI_PROVIDER_ERROR', 'message': detail}, ensure_ascii=False)}\n\n"
             return
         async with SessionFactory() as db:
             db.add(Message(conversation_id=conversation_id, role="assistant", content="".join(answer),
-                           metadata_json={"model": model, "sources": sources_for(hits), "ai_generated": True}))
+                           metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
+                                          "ai_generated": True}))
             await db.commit()
-        yield f"event: done\ndata: {json.dumps({'conversation_id': str(conversation_id), 'sources': sources_for(hits), 'model': model})}\n\n"
+        yield f"event: done\ndata: {json.dumps({'conversation_id': str(conversation_id), 'sources': sources_for(hits), 'model': model, 'triage': triage}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -91,7 +117,7 @@ async def get_conversation(conversation_id: UUID, user: User = Depends(current_u
     if not conversation or conversation.owner_id != user.id:
         raise HTTPException(404, "Conversation not found")
     return {"success": True, "data": {"id": str(conversation.id), "title": conversation.title,
-            "patient_context": str(conversation.patient_id) if user.role in {"DOCTOR", "ADMIN"} and conversation.patient_id else None,
+            "patient_context": str(conversation.patient_id) if (user.is_doctor or user.role == "ADMIN") and conversation.patient_id else None,
             "created_at": conversation.created_at.isoformat()}, "metadata": {}}
 
 

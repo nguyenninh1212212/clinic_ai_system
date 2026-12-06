@@ -17,11 +17,11 @@ async def can_access_document(session: AsyncSession, user: User, document: Docum
     if document.knowledge_base_id:
         kb = await session.get(KnowledgeBase, document.knowledge_base_id)
         if kb and ((user.role == "PATIENT" and kb.visibility in {"PUBLIC", "APPROVED"} and kb.owner_id is None) or
-                   (user.role == "DOCTOR" and kb.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} and kb.owner_id is None) or
-                   (user.role == "DOCTOR" and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id == user.id) or
+                   (user.is_doctor and kb.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} and kb.owner_id is None) or
+                   (user.is_doctor and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id == user.id) or
                    (user.role == "ADMIN")):
             return True
-    if user.role == "DOCTOR" and document.patient_id:
+    if user.is_doctor and document.patient_id:
         return bool(await session.scalar(select(DoctorPatientRelationship.id).where(
             DoctorPatientRelationship.doctor_id == user.id,
             DoctorPatientRelationship.patient_id == document.patient_id,
@@ -41,7 +41,7 @@ async def authorize_patient_context(session: AsyncSession, user: User, patient_i
         return user.id if user.role == "PATIENT" else None
     if user.role == "PATIENT" and patient_id == user.id:
         return patient_id
-    if user.role == "DOCTOR":
+    if user.is_doctor:
         allowed = await session.scalar(select(DoctorPatientRelationship.id).where(
             DoctorPatientRelationship.doctor_id == user.id,
             DoctorPatientRelationship.patient_id == patient_id,

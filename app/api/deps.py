@@ -18,15 +18,23 @@ async def current_user(credentials: HTTPAuthorizationCredentials | None = Depend
         raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
     try:
         payload = decode_access_token(credentials.credentials)
-        user_id = UUID(payload["sub"])
+        subject = payload.get("sub")
+        if payload.get("id") is not None and payload["id"] != subject:
+            raise ValueError("JWT subject mismatch")
+        if payload.get("tokenUse") not in (None, "ACCESS"):
+            raise ValueError("Not an access token")
+        user_id = UUID(subject)
+        token_version = payload.get("ver", payload.get("authVersion", 0))
+        if not isinstance(token_version, int) or token_version < 0:
+            raise ValueError("Invalid token version")
     except (jwt.PyJWTError, ValueError, KeyError):
         raise HTTPException(401, "Invalid or expired access token", headers={"WWW-Authenticate": "Bearer"})
     user = await session.get(User, user_id)
     if not user or not user.active:
         raise HTTPException(401, "Account is inactive or missing")
-    if payload.get("ver", 0) != user.token_version:
+    if token_version != user.token_version:
         raise HTTPException(401, "Access token has been revoked")
-    if user.role == "DOCTOR":
+    if user.role == "STAFF" and user.staff_category == "DOCTOR":
         profile = await session.get(DoctorProfile, user.id)
         if not profile or profile.verification_status != "VERIFIED":
             raise HTTPException(403, "Doctor account is pending administrator verification")

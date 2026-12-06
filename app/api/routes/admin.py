@@ -67,7 +67,7 @@ async def create_relationship(body: RelationshipRequest, _: User = Depends(requi
     doctor = await session.get(User, body.doctor_id)
     patient = await session.get(User, body.patient_id)
     profile = await session.get(DoctorProfile, body.doctor_id)
-    if not doctor or doctor.role != "DOCTOR" or not profile or profile.verification_status != "VERIFIED" or not patient or patient.role != "PATIENT":
+    if not doctor or doctor.role != "STAFF" or doctor.staff_category != "DOCTOR" or not profile or profile.verification_status != "VERIFIED" or not patient or patient.role != "PATIENT":
         raise HTTPException(400, "A doctor and a patient account are required")
     relationship = await session.scalar(select(DoctorPatientRelationship).where(
         DoctorPatientRelationship.doctor_id == doctor.id,
@@ -105,7 +105,7 @@ async def verify_doctor(doctor_id: UUID, body: DoctorVerification,
                         _: User = Depends(require_role("ADMIN")), session: AsyncSession = Depends(get_session)):
     doctor = await session.get(User, doctor_id)
     profile = await session.get(DoctorProfile, doctor_id)
-    if not doctor or doctor.role != "DOCTOR" or not profile:
+    if not doctor or doctor.role != "STAFF" or doctor.staff_category != "DOCTOR" or not profile:
         raise HTTPException(404, "Doctor account not found")
     profile.specialty = body.specialty
     profile.license_number = body.license_number

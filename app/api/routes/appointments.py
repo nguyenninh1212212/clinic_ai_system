@@ -33,7 +33,7 @@ async def book_appointment(body: AppointmentCreate, user: User = Depends(current
     locked = (await session.scalars(select(User).where(User.id.in_(lock_ids)).order_by(User.id).with_for_update())).all()
     doctor = next((candidate for candidate in locked if candidate.id == body.doctor_id), None)
     profile = await session.get(DoctorProfile, body.doctor_id)
-    if not doctor or doctor.role != "DOCTOR" or not doctor.active or not profile or profile.verification_status != "VERIFIED":
+    if not doctor or doctor.role != "STAFF" or doctor.staff_category != "DOCTOR" or not doctor.active or not profile or profile.verification_status != "VERIFIED":
         raise HTTPException(404, "Doctor not found")
     clinic_zone = ZoneInfo(get_settings().clinic_timezone)
     local_start = starts_at.astimezone(clinic_zone)
@@ -62,7 +62,7 @@ async def book_appointment(body: AppointmentCreate, user: User = Depends(current
 async def list_appointments(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     if user.role == "PATIENT":
         stmt = select(Appointment).where(Appointment.patient_id == user.id)
-    elif user.role == "DOCTOR":
+    elif user.role == "STAFF" and user.staff_category == "DOCTOR":
         stmt = select(Appointment).where(Appointment.doctor_id == user.id)
     elif user.role == "ADMIN":
         stmt = select(Appointment)
@@ -76,7 +76,7 @@ async def list_appointments(user: User = Depends(current_user), session: AsyncSe
 @router.get("/doctors")
 async def list_doctors(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     rows = (await session.scalars(select(User).join(DoctorProfile, DoctorProfile.user_id == User.id).where(
-        User.role == "DOCTOR", User.active.is_(True), DoctorProfile.verification_status == "VERIFIED")
+        User.role == "STAFF", User.staff_category == "DOCTOR", User.active.is_(True), DoctorProfile.verification_status == "VERIFIED")
         .order_by(User.full_name))).all()
     return {"success": True, "data": [{"id": str(d.id), "name": d.full_name} for d in rows], "metadata": {}}
 
@@ -84,7 +84,7 @@ async def list_doctors(user: User = Depends(current_user), session: AsyncSession
 @router.put("/availability")
 async def set_availability(body: AvailabilityUpdate, user: User = Depends(current_user),
                            session: AsyncSession = Depends(get_session)):
-    if user.role != "DOCTOR":
+    if user.role != "STAFF" or user.staff_category != "DOCTOR":
         raise HTTPException(403, "Only doctors can set availability")
     seen = set()
     ordered = sorted(body.entries, key=lambda item: (item.weekday, item.starts_at))
@@ -110,7 +110,7 @@ async def get_availability(doctor_id: UUID, day: date, user: User = Depends(curr
                            session: AsyncSession = Depends(get_session)):
     doctor = await session.get(User, doctor_id)
     profile = await session.get(DoctorProfile, doctor_id)
-    if not doctor or doctor.role != "DOCTOR" or not doctor.active or not profile or profile.verification_status != "VERIFIED":
+    if not doctor or doctor.role != "STAFF" or doctor.staff_category != "DOCTOR" or not doctor.active or not profile or profile.verification_status != "VERIFIED":
         raise HTTPException(404, "Doctor not found")
     clinic_zone = ZoneInfo(get_settings().clinic_timezone)
     intervals = (await session.scalars(select(DoctorAvailability).where(
@@ -139,14 +139,15 @@ async def update_appointment(appointment_id: UUID, body: AppointmentUpdate,
     if not appointment:
         raise HTTPException(404, "Appointment not found")
     permitted = {
-        "PATIENT": {"CANCELLED"}, "DOCTOR": {"BOOKED", "DECLINED", "CANCELLED", "COMPLETED"},
+        "PATIENT": {"CANCELLED"}, "STAFF_DOCTOR": {"BOOKED", "DECLINED", "CANCELLED", "COMPLETED"},
         "ADMIN": {"BOOKED", "DECLINED", "CANCELLED", "COMPLETED"},
         "STAFF": {"CHECKED_IN"},
     }
     owns = ((user.role == "PATIENT" and appointment.patient_id == user.id) or
-            (user.role == "DOCTOR" and appointment.doctor_id == user.id) or
+            (user.role == "STAFF" and user.staff_category == "DOCTOR" and appointment.doctor_id == user.id) or
             (user.role == "STAFF" and appointment.staff_id == user.id) or user.role == "ADMIN")
-    if not owns or body.status not in permitted.get(user.role, set()):
+    permission_key = "STAFF_DOCTOR" if user.role == "STAFF" and user.staff_category == "DOCTOR" else user.role
+    if not owns or body.status not in permitted.get(permission_key, set()):
         raise HTTPException(403, "Appointment update is not authorized")
     if appointment.status not in ACTIVE_STATES:
         raise HTTPException(409, "Appointment is already closed")

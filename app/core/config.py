@@ -11,22 +11,25 @@ class Settings(BaseSettings):
     app_name: str = "Healthcare AI Platform"
     environment: str = "development"
     api_v1_prefix: str = "/api/v1"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8002, ge=1, le=65535)
     log_level: str = "INFO"
     database_url: SecretStr = Field(default=SecretStr("postgresql+asyncpg://healthcare:healthcare@localhost:5432/healthcare"))
     jwt_secret: SecretStr = Field(default=SecretStr("development-only-change-me-before-deployment"))
     jwt_expiry_minutes: int = 30
+    user_sync_secret: SecretStr | None = None
     doctor_invite_code: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
     vision_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-small"
-    embedding_dimensions: Literal[1024] = 1024
+    embedding_dimensions: int = Field(default=1024, ge=1024, le=1024)
     default_model_provider: Literal["cloud", "local"] = "cloud"
     local_base_url: str = ""
     local_api_key: SecretStr | None = None
-    local_llm_model: str = "qwen2.5:7b"
-    local_vision_model: str = "llava:7b"
+    local_llm_model: str = "gemma4:e4b"
+    local_vision_model: str = "gemma4:e4b"
     local_endpoint_embedding_model: str = "mxbai-embed-large"
     embedding_provider: Literal["cloud", "openai", "local", "bge_m3"] = "cloud"
     local_embedding_model: str = "BAAI/bge-m3"

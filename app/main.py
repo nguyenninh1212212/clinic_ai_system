@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import engine
-from app.api.routes import admin, appointments, auth, chat, orchestration, rag, vision, users
+from app.api.routes import admin, appointments, auth, chat, internal_users, orchestration, rag, vision, users
 from app.modules import documents
 from app.db.models import AuditEvent
 from app.db.session import SessionFactory
@@ -100,5 +100,5 @@ async def health() -> dict[str, object]:
 
 
 for router in (auth.router, users.router, chat.router, rag.router, documents.router,
-               vision.router, appointments.router, orchestration.router, admin.router):
+               vision.router, appointments.router, orchestration.router, admin.router, internal_users.router):
     app.include_router(router, prefix=settings.api_v1_prefix)

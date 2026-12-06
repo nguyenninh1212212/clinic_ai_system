@@ -61,7 +61,7 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
         shared_ids = select(DocumentShare.document_id).where(DocumentShare.user_id == user.id)
         access_conditions.extend([Document.owner_id == user.id, Document.id.in_(shared_ids),
                                   KnowledgeBase.visibility.in_(["PUBLIC", "APPROVED"])])
-    elif user.role == "DOCTOR":
+    elif user.is_doctor:
         relationship_ids = select(DoctorPatientRelationship.patient_id).where(
             DoctorPatientRelationship.doctor_id == user.id, DoctorPatientRelationship.active.is_(True))
         shared_ids = select(DocumentShare.document_id).where(DocumentShare.user_id == user.id)

@@ -49,7 +49,8 @@ async def register(body: UserCreate, session: AsyncSession = Depends(get_session
     if existing:
         raise HTTPException(409, "An account with this email already exists")
     user = User(email=body.email.lower(), full_name=body.full_name.strip(),
-                password_hash=hash_password(body.password), role=role)
+                password_hash=hash_password(body.password), role="STAFF" if role == "DOCTOR" else role,
+                staff_category="DOCTOR" if role == "DOCTOR" else "MEDICAL_STAFF")
     session.add(user)
     await session.flush()
     if role == "PATIENT":

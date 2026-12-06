@@ -73,7 +73,7 @@ async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = 
                           patient_id: UUID | None = None, knowledge_base_id: UUID | None = None,
                           user: User = Depends(current_user),
                           session: AsyncSession = Depends(get_session)):
-    if user.role not in {"PATIENT", "DOCTOR", "ADMIN"}:
+    if user.role not in {"PATIENT", "STAFF", "MANAGER", "ADMIN", "SUPER_ADMIN"}:
         raise HTTPException(403, "Document uploads are not enabled for this role")
     settings = get_settings()
     suffix = Path(file.filename or "").suffix.lower()
@@ -199,7 +199,7 @@ async def ocr_result(document_id: UUID, user: User = Depends(current_user),
 @router.post("/{document_id}/ocr-result/review")
 async def review_ocr(document_id: UUID, body: dict, user: User = Depends(current_user),
                      session: AsyncSession = Depends(get_session)):
-    if user.role not in {"DOCTOR", "ADMIN"}:
+    if not user.is_doctor and user.role != "ADMIN":
         raise HTTPException(403, "Only a doctor or admin can verify OCR extraction")
     doc = await get_authorized_document(session, user, document_id)
     result = await session.scalar(select(OCRResult).where(OCRResult.document_id == doc.id)
@@ -236,11 +236,11 @@ async def share_document(document_id: UUID, target_user_id: UUID, user: User = D
     target = await session.get(User, target_user_id)
     if not doc or doc.owner_id != user.id or not target:
         raise HTTPException(404, "Document or target user not found")
-    if user.role == "PATIENT" and target.role != "DOCTOR":
+    if user.role == "PATIENT" and not target.is_doctor:
         raise HTTPException(403, "Patients can share records with their care-team doctors")
-    if user.role == "DOCTOR" and (target.role != "PATIENT" or doc.patient_id != target.id):
+    if user.is_doctor and (target.role != "PATIENT" or doc.patient_id != target.id):
         raise HTTPException(403, "Doctors may share a patient document only with that patient")
-    if user.role in {"PATIENT", "DOCTOR"}:
+    if user.role == "PATIENT" or user.is_doctor:
         doctor_id = target.id if user.role == "PATIENT" else user.id
         patient_id = user.id if user.role == "PATIENT" else target.id
         allowed = await session.scalar(select(DoctorPatientRelationship.id).where(
