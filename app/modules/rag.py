@@ -1,5 +1,6 @@
 import re
 import asyncio
+import structlog
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -12,6 +13,8 @@ from app.db.models import (Document, DocumentChunk, DocumentShare, DoctorPatient
 from app.providers.ai import provider
 from app.modules.authorization import authorize_patient_context
 from app.providers.reranker import reranker
+
+logger = structlog.get_logger(__name__)
 
 
 def split_chunks(text: str, size: int = 900, overlap: int = 120) -> list[str]:
@@ -45,7 +48,12 @@ async def index_document(session: AsyncSession, document: Document) -> int:
         await session.delete(row)
     chunks = split_chunks(document.extracted_text)
     settings = get_settings()
-    vectors = await provider.embed(chunks) if provider.can_embed else []
+    vectors = []
+    if provider.can_embed:
+        try:
+            vectors = await provider.embed(chunks)
+        except Exception as exc:
+            logger.warning("rag_document_embedding_unavailable", error_type=type(exc).__name__)
     for idx, content in enumerate(chunks):
         session.add(DocumentChunk(document_id=document.id, chunk_index=idx, content=content,
                                   embedding=vectors[idx] if idx < len(vectors) else None))
@@ -74,6 +82,11 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
             access_conditions.append(Document.patient_id == patient_id)
         else:
             access_conditions.append(Document.patient_id.in_(relationship_ids))
+    elif user.role in {"STAFF", "MANAGER"}:
+        shared_ids = select(DocumentShare.document_id).where(DocumentShare.user_id == user.id)
+        access_conditions.append(or_(and_(KnowledgeBase.visibility.in_(
+            ["PUBLIC", "APPROVED", "HOSPITAL"]), KnowledgeBase.owner_id.is_(None)),
+            Document.id.in_(shared_ids)))
     elif user.role == "ADMIN":
         access_conditions.append(Document.id.is_not(None))
     else:
@@ -85,7 +98,11 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
     results = []
     settings = get_settings()
     if provider.can_embed:
-        embeddings = await provider.embed([query])
+        try:
+            embeddings = await provider.embed([query])
+        except Exception as exc:
+            logger.warning("rag_query_embedding_unavailable", error_type=type(exc).__name__)
+            embeddings = []
         if embeddings:
             vector = embeddings[0]
             distance = DocumentChunk.embedding.cosine_distance(vector).label("distance")

@@ -1,11 +1,11 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from uuid import UUID
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_user
-from app.api.schemas import KnowledgeBaseCreate, RagRequest
-from app.db.models import KnowledgeBase, User
+from app.api.schemas import KnowledgeBaseBulkDelete, KnowledgeBaseCreate, RagRequest
+from app.db.models import Document, KnowledgeBase, User
 from app.db.session import get_session
 from app.modules.rag import query_rag
 from app.modules.documents import upload_document
@@ -39,15 +39,26 @@ async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(
     allowed = {"PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"}
     if body.visibility not in allowed or (is_doctor and body.visibility not in {"DOCTOR_INTERNAL"}):
         raise HTTPException(400, "Invalid or unauthorized knowledge-base visibility")
-    kb = KnowledgeBase(name=body.name.strip(), visibility=body.visibility,
-                       owner_id=None if body.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} else user.id)
+    name = body.name.strip()
+    owner_id = None if body.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} else user.id
+    duplicate = select(KnowledgeBase).where(
+        func.lower(KnowledgeBase.name) == name.lower(), KnowledgeBase.visibility == body.visibility)
+    duplicate = duplicate.where(KnowledgeBase.owner_id.is_(None) if owner_id is None
+                                else KnowledgeBase.owner_id == owner_id)
+    existing = await session.scalar(duplicate)
+    if existing:
+        return {"success": True, "data": {"id": str(existing.id), "name": existing.name,
+                "visibility": existing.visibility, "can_manage": True, "already_exists": True}, "metadata": {}}
+    kb = KnowledgeBase(name=name, visibility=body.visibility, owner_id=owner_id)
     session.add(kb)
     await session.commit()
-    return {"success": True, "data": {"id": str(kb.id), "name": kb.name, "visibility": kb.visibility}, "metadata": {}}
+    return {"success": True, "data": {"id": str(kb.id), "name": kb.name,
+            "visibility": kb.visibility, "can_manage": True}, "metadata": {}}
 
 
 @router.get("/knowledge-bases")
-async def list_knowledge_bases(user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
+async def list_knowledge_bases(page: int = Query(default=1, ge=1), limit: int = Query(default=10, ge=1, le=100),
+                               user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     if user.role == "PATIENT":
         allowed = ["PUBLIC", "APPROVED"]
     elif user.role == "STAFF" and user.staff_category == "DOCTOR":
@@ -55,10 +66,34 @@ async def list_knowledge_bases(user: User = Depends(current_user), session: Asyn
     else:
         allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]
     stmt = select(KnowledgeBase).where(KnowledgeBase.visibility.in_(allowed))
+    count_stmt = select(func.count(KnowledgeBase.id)).where(KnowledgeBase.visibility.in_(allowed))
     if user.role != "ADMIN":
         stmt = stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
-    rows = (await session.scalars(stmt.order_by(KnowledgeBase.name))).all()
-    return {"success": True, "data": [{"id": str(k.id), "name": k.name, "visibility": k.visibility} for k in rows], "metadata": {}}
+        count_stmt = count_stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
+    total = await session.scalar(count_stmt) or 0
+    rows = (await session.scalars(stmt.order_by(KnowledgeBase.name, KnowledgeBase.id)
+                                  .offset((page - 1) * limit).limit(limit))).all()
+    return {"success": True, "data": [{"id": str(k.id), "name": k.name, "visibility": k.visibility,
+            "can_manage": user.role == "ADMIN" or k.owner_id == user.id} for k in rows],
+            "metadata": {"pagination": {"page": page, "limit": limit, "total": total,
+                         "totalPages": (total + limit - 1) // limit}}}
+
+
+@router.get("/knowledge-bases/{knowledge_base_id}/documents")
+async def list_knowledge_documents(knowledge_base_id: UUID, user: User = Depends(current_user),
+                                  session: AsyncSession = Depends(get_session)):
+    kb = await session.get(KnowledgeBase, knowledge_base_id)
+    if not kb or (user.role != "ADMIN" and kb.owner_id not in {None, user.id}):
+        raise HTTPException(404, "Knowledge base not found")
+    if user.role == "PATIENT" and kb.visibility not in {"PUBLIC", "APPROVED"}:
+        raise HTTPException(404, "Knowledge base not found")
+    if user.is_doctor and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id != user.id:
+        raise HTTPException(404, "Knowledge base not found")
+    rows = (await session.scalars(select(Document).where(Document.knowledge_base_id == kb.id)
+                                  .order_by(Document.created_at.desc()).limit(200))).all()
+    return {"success": True, "data": [{"id": str(doc.id), "filename": doc.filename,
+            "status": doc.status, "type": doc.document_type, "created_at": doc.created_at.isoformat()}
+            for doc in rows], "metadata": {}}
 
 
 @router.post("/knowledge-bases/{knowledge_base_id}/documents", status_code=202)
@@ -70,6 +105,22 @@ async def ingest_knowledge_document(knowledge_base_id: UUID, background_tasks: B
         raise HTTPException(404, "Knowledge base not found")
     return await upload_document(background_tasks, file, knowledge_base_id=kb.id,
                                  user=user, session=session)
+
+
+@router.delete("/knowledge-bases/bulk-delete")
+async def delete_knowledge_bases(body: KnowledgeBaseBulkDelete, user: User = Depends(current_user),
+                                 session: AsyncSession = Depends(get_session)):
+    ids = list(dict.fromkeys(body.ids))
+    stmt = select(KnowledgeBase).where(KnowledgeBase.id.in_(ids))
+    if user.role != "ADMIN":
+        stmt = stmt.where(KnowledgeBase.owner_id == user.id)
+    rows = list((await session.scalars(stmt)).all())
+    if len(rows) != len(ids):
+        raise HTTPException(404, "One or more knowledge bases were not found or cannot be deleted")
+    for kb in rows:
+        await session.delete(kb)
+    await session.commit()
+    return {"success": True, "data": {"deleted_ids": [str(kb.id) for kb in rows]}, "metadata": {}}
 
 
 @router.delete("/knowledge-bases/{knowledge_base_id}", status_code=204)

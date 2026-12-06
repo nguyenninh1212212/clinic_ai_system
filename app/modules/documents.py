@@ -4,7 +4,7 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,6 +146,17 @@ async def get_document(document_id: UUID, user: User = Depends(current_user),
             "type": doc.document_type, "text": doc.extracted_text}, "metadata": {}}
 
 
+@router.get("/{document_id}/content")
+async def document_content(document_id: UUID, user: User = Depends(current_user),
+                           session: AsyncSession = Depends(get_session)):
+    from starlette.background import BackgroundTask
+    doc = await get_authorized_document(session, user, document_id)
+    local_path, temporary = await asyncio.to_thread(storage.ensure_local, doc.storage_path)
+    background = BackgroundTask(Path(local_path).unlink, missing_ok=True) if temporary else None
+    return FileResponse(local_path, media_type=doc.content_type, filename=doc.filename,
+                        content_disposition_type="inline", background=background)
+
+
 @router.get("/{document_id}/processing-status")
 async def processing_status(document_id: UUID, user: User = Depends(current_user),
                             session: AsyncSession = Depends(get_session)):
@@ -210,6 +221,15 @@ async def review_ocr(document_id: UUID, body: dict, user: User = Depends(current
     verified = bool(body.get("verified", True))
     if not isinstance(corrected, dict):
         raise HTTPException(422, "fields must be an object")
+    corrected_text = body.get("text")
+    if corrected_text is not None:
+        if not isinstance(corrected_text, str) or len(corrected_text) > 100_000:
+            raise HTTPException(422, "text must be a string up to 100000 characters")
+        result.extracted_text = corrected_text
+        result.structured_data = extract_fields(corrected_text)
+        doc.extracted_text = corrected_text
+        from app.modules.rag import index_document
+        await index_document(session, doc)
     session.add(OCRReview(ocr_result_id=result.id, reviewer_id=user.id,
                           corrected_data=corrected, verified=verified))
     await session.commit()
