@@ -3,9 +3,9 @@ import secrets
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_user
@@ -123,14 +123,28 @@ async def get_conversation(conversation_id: UUID, user: User = Depends(current_u
 
 @router.get("/conversations/{conversation_id}/messages")
 async def conversation_messages(conversation_id: UUID, user: User = Depends(current_user),
-                                session: AsyncSession = Depends(get_session)):
+                                session: AsyncSession = Depends(get_session),
+                                limit: int = Query(default=20, ge=1, le=100),
+                                before: UUID | None = None):
     conversation = await session.get(Conversation, conversation_id)
     if not conversation or conversation.owner_id != user.id:
         raise HTTPException(404, "Conversation not found")
-    messages = (await session.scalars(select(Message).where(Message.conversation_id == conversation.id)
-                                      .order_by(Message.created_at))).all()
-    return {"success": True, "data": [{"id": str(m.id), "role": m.role, "content": m.content,
-            "created_at": m.created_at.isoformat()} for m in messages], "metadata": {}}
+    statement = select(Message).where(Message.conversation_id == conversation.id)
+    if before:
+        cursor = await session.scalar(select(Message).where(
+            Message.id == before, Message.conversation_id == conversation.id))
+        if not cursor:
+            raise HTTPException(400, "Message cursor does not belong to this conversation")
+        statement = statement.where(tuple_(Message.created_at, Message.id) < tuple_(cursor.created_at, cursor.id))
+    rows = (await session.scalars(statement.order_by(Message.created_at.desc(), Message.id.desc())
+                                  .limit(limit + 1))).all()
+    has_more = len(rows) > limit
+    page = list(reversed(rows[:limit]))
+    next_cursor = str(page[0].id) if has_more and page else None
+    return {"success": True, "data": {"messages": [
+            {"id": str(message.id), "role": message.role, "content": message.content,
+             "created_at": message.created_at.isoformat(), "metadata": message.metadata_json}
+            for message in page], "nextCursor": next_cursor, "hasMore": has_more}, "metadata": {}}
 
 
 @router.delete("/conversations/{conversation_id}", status_code=204)

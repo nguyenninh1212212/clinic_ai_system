@@ -19,7 +19,10 @@ class AIProvider:
         local_key = self.settings.local_api_key.get_secret_value().strip() if self.settings.local_api_key else "local-dev"
         self.cloud_client = (AsyncOpenAI(api_key=cloud_key, base_url=self.settings.openai_base_url)
                              if cloud_key else None)
-        self.local_client = (AsyncOpenAI(api_key=local_key, base_url=self.settings.local_base_url)
+        # A down local endpoint should fail once instead of spending several
+        # seconds retrying both RAG embeddings and chat completions.
+        self.local_client = (AsyncOpenAI(api_key=local_key, base_url=self.settings.local_base_url,
+                                         max_retries=0)
                              if self.settings.local_base_url.strip() else None)
 
     def client_for(self, provider_name: str | None = None) -> AsyncOpenAI | None:

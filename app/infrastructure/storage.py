@@ -8,7 +8,7 @@ from app.core.config import get_settings
 
 
 class ObjectStorage:
-    """Local development or S3/MinIO-compatible object storage adapter."""
+    """Local development or S3-compatible object storage adapter (including Tigris)."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -25,8 +25,7 @@ class ObjectStorage:
 
     def save(self, key: str, data: bytes, content_type: str) -> str:
         if self.client:
-            self.client.put_object(Bucket=self.settings.s3_bucket, Key=key, Body=data, ContentType=content_type,
-                                   ServerSideEncryption="AES256")
+            self.client.put_object(Bucket=self.settings.s3_bucket, Key=key, Body=data, ContentType=content_type)
             return f"s3://{self.settings.s3_bucket}/{key}"
         path = Path(self.settings.upload_directory).resolve() / key
         path.parent.mkdir(parents=True, exist_ok=True)

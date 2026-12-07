@@ -2,7 +2,7 @@ from functools import lru_cache
 
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,11 +41,14 @@ class Settings(BaseSettings):
     clinic_timezone: str = "Asia/Ho_Chi_Minh"
     yolo_model_path: str | None = None
     storage_backend: str = "local"
-    s3_endpoint_url: str = ""
-    s3_region: str = "us-east-1"
+    s3_endpoint_url: str = Field(default="https://t3.storage.dev",
+                                validation_alias=AliasChoices("AWS_ENDPOINT_URL", "S3_ENDPOINT_URL"))
+    s3_region: str = Field(default="auto", validation_alias=AliasChoices("AWS_REGION", "S3_REGION"))
     s3_bucket: str = "healthcare-documents"
-    s3_access_key: SecretStr | None = None
-    s3_secret_key: SecretStr | None = None
+    s3_access_key: SecretStr | None = Field(default=None,
+                                             validation_alias=AliasChoices("AWS_ACCESS_KEY_ID", "S3_ACCESS_KEY"))
+    s3_secret_key: SecretStr | None = Field(default=None,
+                                             validation_alias=AliasChoices("AWS_SECRET_ACCESS_KEY", "S3_SECRET_KEY"))
     rabbitmq_url: str = ""
     document_retention_days: int = 0
     cors_origins: str = "http://localhost:3000,http://localhost:5173"

@@ -89,11 +89,13 @@ async def list_knowledge_documents(knowledge_base_id: UUID, user: User = Depends
         raise HTTPException(404, "Knowledge base not found")
     if user.is_doctor and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id != user.id:
         raise HTTPException(404, "Knowledge base not found")
-    rows = (await session.scalars(select(Document).where(Document.knowledge_base_id == kb.id)
+    rows = (await session.execute(select(Document.id, Document.filename, Document.status,
+                                        Document.document_type, Document.created_at)
+                                  .where(Document.knowledge_base_id == kb.id)
                                   .order_by(Document.created_at.desc()).limit(200))).all()
-    return {"success": True, "data": [{"id": str(doc.id), "filename": doc.filename,
-            "status": doc.status, "type": doc.document_type, "created_at": doc.created_at.isoformat()}
-            for doc in rows], "metadata": {}}
+    return {"success": True, "data": [{"id": str(document_id), "filename": filename,
+            "status": status, "type": document_type, "created_at": created_at.isoformat()}
+            for document_id, filename, status, document_type, created_at in rows], "metadata": {}}
 
 
 @router.post("/knowledge-bases/{knowledge_base_id}/documents", status_code=202)
