@@ -40,6 +40,7 @@ class ChatRequest(BaseModel):
     conversation_id: UUID | None = None
     patient_id: UUID | None = None
     use_rag: bool = True
+    use_llm: bool = True
     provider: Literal["cloud", "local"] | None = None
     available_specialties: list[str] = Field(default_factory=list, max_length=100)
     document_ids: list[UUID] = Field(default_factory=list, max_length=5)

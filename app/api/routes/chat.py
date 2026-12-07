@@ -13,7 +13,7 @@ from app.api.schemas import ChatRequest
 from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
 from app.db.session import SessionFactory, get_session
-from app.modules.chat import prepare_chat, sources_for
+from app.modules.chat import format_retrieval_answer, is_simple_retrieval_request, prepare_chat, sources_for
 from app.modules.triage import classify_patient_message
 from app.providers.ai import provider
 
@@ -38,8 +38,13 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
-        answer, model = await provider.generate(messages, body.provider)
-        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
+        llm_used = user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+                                     not is_simple_retrieval_request(body.message)))
+        if llm_used:
+            answer, model = await provider.generate(messages, body.provider)
+            triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
+        else:
+            answer, model, triage = format_retrieval_answer(hits), "retrieval-only", None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     except RuntimeError as exc:
@@ -52,12 +57,12 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
         raise HTTPException(502, detail)
     session.add(Message(conversation_id=conversation_id, role="assistant", content=answer,
                         metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
-                                       "ai_generated": True}))
+                                       "ai_generated": llm_used, "llm_used": llm_used}))
     await session.commit()
     return {"success": True, "data": {"conversation_id": str(conversation_id), "answer": answer,
             "disclaimer": "AI-generated information; not a diagnosis or substitute for professional care.",
-            "triage": triage},
-            "metadata": {"model": model, "sources": sources_for(hits), "triage": triage}}
+            "triage": triage, "llm_used": llm_used},
+            "metadata": {"model": model, "sources": sources_for(hits), "triage": triage, "llm_used": llm_used}}
 
 
 @router.post("/chat/stream")
@@ -68,7 +73,9 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
-        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
+        llm_used = user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+                                     not is_simple_retrieval_request(body.message)))
+        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if llm_used and user.role == "PATIENT" else None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     owner_id = user.id
@@ -77,9 +84,15 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         answer = []
         model = "unknown"
         try:
-            async for token, model in provider.stream(messages, body.provider):
-                answer.append(token)
-                yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+            if llm_used:
+                async for token, model in provider.stream(messages, body.provider):
+                    answer.append(token)
+                    yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+            else:
+                model = "retrieval-only"
+                answer_text = format_retrieval_answer(hits)
+                answer.append(answer_text)
+                yield f"data: {json.dumps({'token': answer_text}, ensure_ascii=False)}\n\n"
         except PermissionError:
             yield f"event: error\ndata: {json.dumps({'code': 'DATA_SHARING_DISABLED'})}\n\n"
             return
@@ -94,9 +107,9 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         async with SessionFactory() as db:
             db.add(Message(conversation_id=conversation_id, role="assistant", content="".join(answer),
                            metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
-                                          "ai_generated": True}))
+                                          "ai_generated": llm_used, "llm_used": llm_used}))
             await db.commit()
-        yield f"event: done\ndata: {json.dumps({'conversation_id': str(conversation_id), 'sources': sources_for(hits), 'model': model, 'triage': triage}, ensure_ascii=False)}\n\n"
+        yield f"event: done\ndata: {json.dumps({'conversation_id': str(conversation_id), 'sources': sources_for(hits), 'model': model, 'triage': triage, 'llm_used': llm_used}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

@@ -28,8 +28,8 @@ class Settings(BaseSettings):
     default_model_provider: Literal["cloud", "local"] = "cloud"
     local_base_url: str = ""
     local_api_key: SecretStr | None = None
-    local_llm_model: str = "gemma4:e4b"
-    local_vision_model: str = "gemma4:e4b"
+    local_llm_model: str = "gemma3:1b"
+    local_vision_model: str = "gemma3:1b"
     local_endpoint_embedding_model: str = "qwen3-embedding:0.6b"
     embedding_provider: Literal["cloud", "openai", "local", "bge_m3"] = "cloud"
     local_embedding_model: str = "BAAI/bge-m3"
