@@ -16,6 +16,7 @@ from app.modules import documents
 from app.db.models import AuditEvent
 from app.db.session import SessionFactory
 from app.core.security import decode_access_token
+from app.infrastructure.cache import close_cache
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -29,6 +30,7 @@ async def lifespan(_: FastAPI):
         raise RuntimeError("Set a strong random JWT_SECRET before production startup")
     logger.info("application_started", environment=settings.environment)
     yield
+    await close_cache()
     await engine.dispose()
     logger.info("application_stopped")
 

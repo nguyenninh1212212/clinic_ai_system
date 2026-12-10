@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from io import BytesIO
 import mimetypes
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -45,7 +46,8 @@ class AIProvider:
         if provider_name == "cloud" and not self.settings.allow_external_phi:
             raise PermissionError("External AI data sharing is disabled by deployment policy")
 
-    async def generate(self, messages: list[dict[str, str]], provider_name: str | None = None) -> tuple[str, str]:
+    async def generate(self, messages: list[dict[str, str]], provider_name: str | None = None,
+                       thinking_mode: bool = False) -> tuple[str, str]:
         selected = (provider_name or self.settings.default_model_provider).lower()
         client = self.client_for(selected)
         if not client:
@@ -54,8 +56,43 @@ class AIProvider:
             raise RuntimeError("Local model endpoint is not configured; set LOCAL_BASE_URL")
         self._require_cloud_disclosure(selected)
         model = self.model_for("llm", selected)
-        response = await client.chat.completions.create(model=model, messages=messages)
+        request_options = {"extra_body": {"reasoning_effort": "high" if thinking_mode else "none"}} if selected == "local" else {}
+        response = await client.chat.completions.create(model=model, messages=messages, **request_options)
         return response.choices[0].message.content or "", f"{selected}:{model}"
+
+    async def transcribe(self, audio: bytes, filename: str, language: str = "vi",
+                         provider_name: str | None = None) -> tuple[str, str]:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            raise RuntimeError(f"{selected.title()} model endpoint is not configured")
+        self._require_cloud_disclosure(selected)
+        model = self.model_for("llm", selected)
+        audio_file = BytesIO(audio)
+        audio_file.name = filename
+        result = await client.audio.transcriptions.create(
+            model=model, file=audio_file, language=language,
+            prompt="Transcribe Vietnamese speech verbatim. Preserve medical terms, medicine names, numbers, and negations. Do not summarize or infer.",
+            response_format="text",
+        )
+        return str(result), f"{selected}:{model}"
+
+    async def translate_audio(self, audio: bytes, filename: str, source_language: str, target_language: str,
+                              provider_name: str | None = None) -> tuple[str, str]:
+        selected = (provider_name or self.settings.default_model_provider).lower()
+        client = self.client_for(selected)
+        if not client:
+            raise RuntimeError(f"{selected.title()} model endpoint is not configured")
+        self._require_cloud_disclosure(selected)
+        model = self.model_for("llm", selected)
+        audio_file = BytesIO(audio)
+        audio_file.name = filename
+        result = await client.audio.translations.create(
+            model=model, file=audio_file,
+            extra_body={"to_language": target_language, "language": source_language},
+            response_format="text",
+        )
+        return str(result), f"{selected}:{model}"
 
     async def stream(self, messages: list[dict[str, str]],
                      provider_name: str | None = None) -> AsyncIterator[tuple[str, str]]:

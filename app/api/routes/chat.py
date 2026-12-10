@@ -3,13 +3,13 @@ import secrets
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_user
-from app.api.schemas import ChatRequest
+from app.api.schemas import ChatRequest, EmrDraftRequest
 from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
 from app.db.session import SessionFactory, get_session
@@ -19,6 +19,77 @@ from app.providers.ai import provider
 
 router = APIRouter(tags=["chat"])
 logger = structlog.get_logger(__name__)
+
+
+@router.post("/audio/transcribe")
+async def transcribe_audio(file: UploadFile = File(...), user: User = Depends(current_user)):
+    if not user.is_doctor:
+        raise HTTPException(403, "Only clinic staff can process clinical audio")
+    if file.content_type not in {"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"}:
+        raise HTTPException(415, "Audio must be WAV format")
+    try:
+        audio = await file.read(25 * 1024 * 1024 + 1)
+        if not audio or len(audio) > 25 * 1024 * 1024:
+            raise HTTPException(413, "Audio file must be 25 MB or smaller")
+        text, model = await provider.transcribe(audio, file.filename or "recording.wav", "vi")
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(503, str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("audio_transcription_failed", error_type=type(exc).__name__)
+        raise HTTPException(502, "Không thể phiên âm audio bằng model đã cấu hình")
+    return {"success": True, "data": {"text": text, "model": model, "language": "vi"}, "metadata": {}}
+
+
+@router.post("/audio/translate")
+async def translate_audio(file: UploadFile = File(...), source_language: str = Form(default="vi"), target_language: str = Form(default="en"),
+                         user: User = Depends(current_user)):
+    if not user.is_doctor:
+        raise HTTPException(403, "Only clinic staff can process clinical audio")
+    if file.content_type not in {"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"}:
+        raise HTTPException(415, "Audio must be WAV format")
+    if source_language not in {"vi", "en"} or target_language not in {"vi", "en"} or source_language == target_language:
+        raise HTTPException(422, "Audio translation requires source and target languages vi/en to be different")
+    try:
+        audio = await file.read(25 * 1024 * 1024 + 1)
+        if not audio or len(audio) > 25 * 1024 * 1024:
+            raise HTTPException(413, "Audio file must be 25 MB or smaller")
+        text, model = await provider.translate_audio(audio, file.filename or "recording.wav", source_language, target_language)
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(503, str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("audio_translation_failed", error_type=type(exc).__name__)
+        raise HTTPException(502, "Không thể dịch audio bằng model đã cấu hình")
+    return {"success": True, "data": {"text": text, "model": model, "target_language": target_language}, "metadata": {}}
+
+
+@router.post("/emr/draft")
+async def draft_emr(body: EmrDraftRequest, user: User = Depends(current_user)):
+    if not user.is_doctor:
+        raise HTTPException(403, "Only clinic staff can create EMR drafts")
+    system = ("Bạn là trợ lý nhập liệu bệnh án cho bác sĩ. Trả lời duy nhất JSON hợp lệ với các khóa: "
+              "chief_complaint, history_of_present_illness, medical_history_summary, examination, "
+              "assessment, plan, diagnosis, missing_information. Viết tiếng Việt. Chỉ tổ chức lại "
+              "thông tin đã cung cấp; không bịa triệu chứng, dấu hiệu, chẩn đoán, thuốc hoặc kế hoạch. "
+              "Thông tin thiếu để chuỗi rỗng hoặc mảng rỗng. Phân biệt tiền sử được ghi nhận với ghi chú "
+              "buổi khám. Đây là bản nháp cần bác sĩ xác minh trước khi đưa vào hồ sơ chính thức.")
+    user_content = f"GHI CHÚ KHÁM / LỜI ĐỌC:\n{body.notes}\n\nTIỀN SỬ BỆNH ĐÃ CUNG CẤP:\n{body.medical_history or 'Không cung cấp'}"
+    try:
+        content, model = await provider.generate([{"role": "system", "content": system}, {"role": "user", "content": user_content}])
+        parsed = json.loads(content)
+        required = {"chief_complaint", "history_of_present_illness", "medical_history_summary", "examination", "assessment", "plan", "diagnosis", "missing_information"}
+        if not isinstance(parsed, dict) or not required.issubset(parsed):
+            raise ValueError("Invalid EMR draft shape")
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(503, str(exc))
+    except Exception as exc:
+        logger.warning("emr_draft_failed", error_type=type(exc).__name__)
+        raise HTTPException(502, "Không thể tạo bản nháp EMR hợp lệ")
+    return {"success": True, "data": {"draft": parsed, "model": model,
+            "review_required": True, "saved": False}}
 
 
 def verify_authorized_context(body: ChatRequest, service_token: str | None) -> None:
@@ -39,13 +110,13 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
         system_answer = verified_system_answer(body.authorized_context) if user.role == "PATIENT" else None
-        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (not body.use_rag or bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
         )
         if system_answer:
             answer, model, triage = system_answer, "clinic-backend", None
         elif llm_used:
-            answer, model = await provider.generate(messages, body.provider)
+            answer, model = await provider.generate(messages, body.provider, body.thinking_mode)
             triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
         else:
             answer, model, triage = format_retrieval_answer(hits), "retrieval-only", None
@@ -78,7 +149,7 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
         system_answer = verified_system_answer(body.authorized_context) if user.role == "PATIENT" else None
-        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (not body.use_rag or bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
         )
         triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if llm_used and user.role == "PATIENT" and not is_clinic_information_request(body.message) else None

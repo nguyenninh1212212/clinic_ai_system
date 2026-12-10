@@ -41,10 +41,16 @@ class ChatRequest(BaseModel):
     patient_id: UUID | None = None
     use_rag: bool = True
     use_llm: bool = True
+    thinking_mode: bool = False
     provider: Literal["cloud", "local"] | None = None
     available_specialties: list[str] = Field(default_factory=list, max_length=100)
     document_ids: list[UUID] = Field(default_factory=list, max_length=5)
     authorized_context: str | None = Field(default=None, max_length=24000)
+
+
+class EmrDraftRequest(BaseModel):
+    notes: str = Field(min_length=1, max_length=12000)
+    medical_history: str | None = Field(default=None, max_length=12000)
 
 
 class RagRequest(BaseModel):

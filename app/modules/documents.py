@@ -14,6 +14,7 @@ from app.db.models import (Document, DocumentProcessingJob, DocumentShare, Docto
                            OCRResult, OCRReview, User)
 from app.db.session import SessionFactory, get_session
 from app.infrastructure.storage import storage
+from app.infrastructure.cache import get_json, invalidate, invalidate_rag_corpus, set_json
 from app.modules.authorization import get_authorized_document
 from app.modules.rag import index_document
 from app.providers.ocr import ocr_provider
@@ -33,6 +34,7 @@ async def process_document(document_id) -> None:
         document = await session.get(Document, document_id)
         if not document:
             return
+        await invalidate(f"ai:ocr:document:{document.id}")
         job = await session.scalar(select(DocumentProcessingJob).where(
             DocumentProcessingJob.document_id == document.id).order_by(DocumentProcessingJob.created_at.desc()))
         if job:
@@ -57,6 +59,7 @@ async def process_document(document_id) -> None:
                 job.status = "COMPLETED"
             await session.flush()
             await index_document(session, document)
+            await invalidate(f"ai:ocr:document:{document.id}")
         except Exception as exc:
             document.status = "FAILED"
             if job:
@@ -66,6 +69,7 @@ async def process_document(document_id) -> None:
                                   structured_data={"error": type(exc).__name__, "requires_human_review": True},
                                   confidence=0.0, document_type="UNKNOWN"))
             await session.commit()
+            await invalidate(f"ai:ocr:document:{document.id}")
 
 
 @router.post("/upload", status_code=202)
@@ -109,6 +113,7 @@ async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = 
     job = DocumentProcessingJob(document_id=document.id, status="QUEUED")
     session.add(job)
     await session.commit()
+    await invalidate(f"ai:ocr:document:{document.id}")
     if get_settings().rabbitmq_url:
         try:
             await enqueue_document(document.id)
@@ -177,6 +182,7 @@ async def retry_processing(document_id: UUID, background_tasks: BackgroundTasks,
     job = DocumentProcessingJob(document_id=doc.id, status="QUEUED")
     session.add(job)
     await session.commit()
+    await invalidate(f"ai:ocr:document:{doc.id}")
     if get_settings().rabbitmq_url:
         try:
             await enqueue_document(doc.id)
@@ -195,16 +201,22 @@ async def retry_processing(document_id: UUID, background_tasks: BackgroundTasks,
 async def ocr_result(document_id: UUID, user: User = Depends(current_user),
                      session: AsyncSession = Depends(get_session)):
     doc = await get_authorized_document(session, user, document_id)
+    cache_key = f"ai:ocr:document:{doc.id}"
+    cached = await get_json(cache_key)
+    if isinstance(cached, dict):
+        return {"success": True, "data": cached, "metadata": {"cache": "hit"}}
     result = await session.scalar(select(OCRResult).where(OCRResult.document_id == doc.id).order_by(OCRResult.created_at.desc()))
     if not result:
         raise HTTPException(202, "OCR result is still processing")
     reviews = (await session.scalars(select(OCRReview).where(OCRReview.ocr_result_id == result.id)
                                      .order_by(OCRReview.created_at.desc()))).all()
     latest = reviews[0] if reviews else None
-    return {"success": True, "data": {"text": result.extracted_text,
+    response = {"text": result.extracted_text,
             "fields": latest.corrected_data if latest else result.structured_data,
             "confidence": result.confidence, "document_type": result.document_type,
-            "verified": bool(latest and latest.verified), "review_required": not bool(latest and latest.verified)}, "metadata": {}}
+            "verified": bool(latest and latest.verified), "review_required": not bool(latest and latest.verified)}
+    await set_json(cache_key, response, 30)
+    return {"success": True, "data": response, "metadata": {"cache": "miss"}}
 
 
 @router.post("/{document_id}/ocr-result/review")
@@ -233,6 +245,8 @@ async def review_ocr(document_id: UUID, body: dict, user: User = Depends(current
     session.add(OCRReview(ocr_result_id=result.id, reviewer_id=user.id,
                           corrected_data=corrected, verified=verified))
     await session.commit()
+    await invalidate(f"ai:ocr:document:{doc.id}")
+    await invalidate_rag_corpus()
     return {"success": True, "data": {"verified": verified, "reviewed_by": str(user.id)}, "metadata": {}}
 
 
@@ -285,3 +299,5 @@ async def delete_document(document_id: UUID, user: User = Depends(current_user),
     await asyncio.to_thread(storage.delete, doc.storage_path)
     await session.delete(doc)
     await session.commit()
+    await invalidate(f"ai:ocr:document:{doc.id}")
+    await invalidate_rag_corpus()

@@ -1,5 +1,7 @@
 import re
 import asyncio
+import hashlib
+import json
 import structlog
 from uuid import UUID
 
@@ -12,6 +14,7 @@ from app.db.models import (Document, DocumentChunk, DocumentShare, DoctorPatient
 from app.providers.ai import provider
 from app.modules.authorization import authorize_patient_context
 from app.providers.reranker import reranker
+from app.infrastructure.cache import get_json, invalidate_rag_corpus, rag_corpus_version, set_json
 
 logger = structlog.get_logger(__name__)
 
@@ -75,6 +78,7 @@ async def index_document(session: AsyncSession, document: Document) -> int:
         session.add(DocumentChunk(document_id=document.id, chunk_index=idx, content=content,
                                   embedding=vectors[idx] if idx < len(vectors) else None))
     await session.commit()
+    await invalidate_rag_corpus()
     return len(chunks)
 
 
@@ -108,6 +112,27 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
         access_conditions.append(Document.id.is_not(None))
     else:
         raise HTTPException(403, "RAG access is not enabled for this role")
+
+    normalized_query = re.sub(r"\s+", " ", query).strip().casefold()
+    query_hash = hashlib.sha256(normalized_query.encode("utf-8")).hexdigest()
+    version = await rag_corpus_version()
+    cache_key = "ai:rag:query:" + hashlib.sha256(json.dumps([
+        str(user.id), user.role, user.staff_category, str(patient_id) if patient_id else None,
+        query_hash, top_k, version,
+    ], separators=(",", ":")).encode("utf-8")).hexdigest()
+    cached_hits = await get_json(cache_key)
+    if isinstance(cached_hits, list):
+        cached_ids = list(dict.fromkeys(
+            UUID(hit["document_id"]) for hit in cached_hits
+            if isinstance(hit, dict) and isinstance(hit.get("document_id"), str)
+        ))
+        if not cached_ids:
+            return []
+        visible_ids = set((await session.scalars(
+            select(Document.id).outerjoin(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
+            .where(Document.id.in_(cached_ids), Document.status == "READY", or_(*access_conditions))
+        )).all())
+        return [hit for hit in cached_hits if UUID(hit["document_id"]) in visible_ids]
 
     base = select(DocumentChunk.content, Document.id, Document.filename).join(
         Document, Document.id == DocumentChunk.document_id).outerjoin(
@@ -147,4 +172,33 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
         for score, content, document_id, filename in sorted(ranked, key=lambda row: row[0], reverse=True)[:top_k]:
             results.append({"text": content, "document_id": str(document_id),
                             "filename": filename, "score": round(score, 4)})
-    return await annotate_verification(session, results)
+    results = await annotate_verification(session, results)
+    await set_json(cache_key, results, 30)
+    return results
+
+
+def deduplicate_sources(hits: list[dict]) -> list[dict]:
+    """Collapse multiple retrieved chunks from the same source document."""
+    sources: dict[str, dict] = {}
+    for hit in hits:
+        document_id = hit.get("document_id")
+        filename = str(hit.get("filename") or "").strip()
+        identity = f"document:{document_id}" if document_id else f"filename:{filename.casefold()}"
+        if identity in sources:
+            current = sources[identity]
+            score = hit.get("score", hit.get("semantic_score"))
+            current_score = current.get("score")
+            if isinstance(score, (int, float)) and (not isinstance(current_score, (int, float)) or score > current_score):
+                current["score"] = score
+            if hit.get("source_status") == "unverified_extraction":
+                current["verified"] = None
+                current["source_status"] = "unverified_extraction"
+            continue
+        sources[identity] = {
+            "document_id": document_id,
+            "filename": filename,
+            "score": hit.get("score", hit.get("semantic_score")),
+            "verified": hit.get("verified"),
+            "source_status": hit.get("source_status"),
+        }
+    return list(sources.values())

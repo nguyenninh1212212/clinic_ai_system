@@ -55,9 +55,10 @@ class ObjectStorage:
 
     def delete(self, uri: str) -> None:
         if uri.startswith("s3://"):
-            if self.client:
-                bucket, key = uri[5:].split("/", 1)
-                self.client.delete_object(Bucket=bucket, Key=key)
+            if not self.client:
+                raise RuntimeError("S3 object-storage provider is not configured")
+            bucket, key = uri[5:].split("/", 1)
+            self.client.delete_object(Bucket=bucket, Key=key)
             return
         Path(uri).unlink(missing_ok=True)
 

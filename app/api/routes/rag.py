@@ -7,10 +7,13 @@ from app.api.deps import current_user
 from app.api.schemas import KnowledgeBaseBulkDelete, KnowledgeBaseCreate, RagRequest
 from app.db.models import Document, KnowledgeBase, User
 from app.db.session import get_session
-from app.modules.rag import query_rag
+from app.modules.rag import deduplicate_sources, query_rag
 from app.modules.documents import upload_document
 from app.modules.authorization import get_authorized_document
 from app.providers.ai import provider
+from app.infrastructure.storage import storage
+from app.infrastructure.cache import invalidate, invalidate_rag_corpus
+import asyncio
 
 router = APIRouter(prefix="/rag", tags=["RAG"])
 
@@ -24,10 +27,8 @@ async def rag_query(body: RagRequest, user: User = Depends(current_user),
         raise HTTPException(503, str(exc))
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
-    return {"success": True, "data": {"answer_context": hits, "sources": [
-        {"document_id": hit["document_id"], "filename": hit["filename"], "score": hit["score"],
-         "verified": hit["verified"], "source_status": hit["source_status"]}
-            for hit in hits]}, "metadata": {"retrieval": "hybrid_semantic_reranked" if provider.can_embed else "keyword"}}
+    return {"success": True, "data": {"answer_context": hits, "sources": deduplicate_sources(hits)},
+            "metadata": {"retrieval": "hybrid_semantic_reranked" if provider.can_embed else "keyword"}}
 
 
 @router.post("/knowledge-bases", status_code=201)
@@ -52,6 +53,7 @@ async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(
     kb = KnowledgeBase(name=name, visibility=body.visibility, owner_id=owner_id)
     session.add(kb)
     await session.commit()
+    await invalidate_rag_corpus()
     return {"success": True, "data": {"id": str(kb.id), "name": kb.name,
             "visibility": kb.visibility, "can_manage": True}, "metadata": {}}
 
@@ -109,6 +111,29 @@ async def ingest_knowledge_document(knowledge_base_id: UUID, background_tasks: B
                                  user=user, session=session)
 
 
+@router.delete("/knowledge-bases/{knowledge_base_id}/documents/{document_id}", status_code=204)
+async def delete_knowledge_document(knowledge_base_id: UUID, document_id: UUID,
+                                    user: User = Depends(current_user),
+                                    session: AsyncSession = Depends(get_session)):
+    kb = await session.get(KnowledgeBase, knowledge_base_id)
+    if not kb or (user.role != "ADMIN" and kb.owner_id != user.id):
+        raise HTTPException(404, "Knowledge base not found")
+    document = await session.scalar(select(Document).where(
+        Document.id == document_id, Document.knowledge_base_id == kb.id))
+    if not document:
+        raise HTTPException(404, "Document not found in this knowledge base")
+    if document.status == "PROCESSING":
+        raise HTTPException(409, "Wait for document processing to finish before deleting it")
+    try:
+        await asyncio.to_thread(storage.delete, document.storage_path)
+    except Exception as exc:
+        raise HTTPException(503, "Could not delete the stored document; database record was kept") from exc
+    await session.delete(document)
+    await session.commit()
+    await invalidate(f"ai:ocr:document:{document.id}")
+    await invalidate_rag_corpus()
+
+
 @router.delete("/knowledge-bases/bulk-delete")
 async def delete_knowledge_bases(body: KnowledgeBaseBulkDelete, user: User = Depends(current_user),
                                  session: AsyncSession = Depends(get_session)):
@@ -122,6 +147,7 @@ async def delete_knowledge_bases(body: KnowledgeBaseBulkDelete, user: User = Dep
     for kb in rows:
         await session.delete(kb)
     await session.commit()
+    await invalidate_rag_corpus()
     return {"success": True, "data": {"deleted_ids": [str(kb.id) for kb in rows]}, "metadata": {}}
 
 
@@ -133,6 +159,7 @@ async def delete_knowledge_base(knowledge_base_id: UUID, user: User = Depends(cu
         raise HTTPException(404, "Knowledge base not found")
     await session.delete(kb)
     await session.commit()
+    await invalidate_rag_corpus()
 
 
 @router.post("/documents/{document_id}/reindex")
