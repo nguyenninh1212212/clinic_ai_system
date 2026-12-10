@@ -13,7 +13,7 @@ from app.api.schemas import ChatRequest
 from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
 from app.db.session import SessionFactory, get_session
-from app.modules.chat import format_retrieval_answer, is_simple_retrieval_request, prepare_chat, sources_for
+from app.modules.chat import format_retrieval_answer, is_clinic_information_request, is_simple_retrieval_request, prepare_chat, sources_for, verified_system_answer
 from app.modules.triage import classify_patient_message
 from app.providers.ai import provider
 
@@ -38,11 +38,15 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
-        llm_used = user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+        system_answer = verified_system_answer(body.authorized_context) if user.role == "PATIENT" else None
+        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
-        if llm_used:
+        )
+        if system_answer:
+            answer, model, triage = system_answer, "clinic-backend", None
+        elif llm_used:
             answer, model = await provider.generate(messages, body.provider)
-            triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" else None
+            triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
         else:
             answer, model, triage = format_retrieval_answer(hits), "retrieval-only", None
     except PermissionError as exc:
@@ -73,9 +77,11 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
                                                               body.conversation_id, body.patient_id, body.use_rag,
                                                               body.document_ids, body.authorized_context)
-        llm_used = user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
+        system_answer = verified_system_answer(body.authorized_context) if user.role == "PATIENT" else None
+        llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
-        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if llm_used and user.role == "PATIENT" else None
+        )
+        triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if llm_used and user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     owner_id = user.id
@@ -84,7 +90,11 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         answer = []
         model = "unknown"
         try:
-            if llm_used:
+            if system_answer:
+                model = "clinic-backend"
+                answer.append(system_answer)
+                yield f"data: {json.dumps({'token': system_answer}, ensure_ascii=False)}\n\n"
+            elif llm_used:
                 async for token, model in provider.stream(messages, body.provider):
                     answer.append(token)
                     yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
