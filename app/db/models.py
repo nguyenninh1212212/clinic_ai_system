@@ -32,6 +32,14 @@ class User(TimestampMixin, Base):
     def is_doctor(self) -> bool:
         return self.role == "STAFF" and self.staff_category == "DOCTOR"
 
+    @property
+    def can_process_clinical_audio(self) -> bool:
+        return self.is_doctor or self.role in {"ADMIN", "SUPER_ADMIN"}
+
+    @property
+    def can_process_audio(self) -> bool:
+        return self.can_process_clinical_audio or self.role == "PATIENT"
+
 
 class PatientProfile(TimestampMixin, Base):
     __tablename__ = "patient_profiles"

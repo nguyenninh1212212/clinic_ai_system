@@ -13,7 +13,7 @@ from app.api.schemas import ChatRequest, EmrDraftRequest
 from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
 from app.db.session import SessionFactory, get_session
-from app.modules.chat import format_retrieval_answer, is_clinic_information_request, is_simple_retrieval_request, prepare_chat, sources_for, verified_system_answer
+from app.modules.chat import format_retrieval_answer, is_clinic_information_request, is_simple_retrieval_request, prepare_chat, prevent_unverified_booking_claim, sources_for, verified_system_answer
 from app.modules.triage import classify_patient_message
 from app.providers.ai import provider
 
@@ -23,8 +23,8 @@ logger = structlog.get_logger(__name__)
 
 @router.post("/audio/transcribe")
 async def transcribe_audio(file: UploadFile = File(...), user: User = Depends(current_user)):
-    if not user.is_doctor:
-        raise HTTPException(403, "Only clinic staff can process clinical audio")
+    if not user.can_process_audio:
+        raise HTTPException(403, "Account is not allowed to process audio")
     if file.content_type not in {"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"}:
         raise HTTPException(415, "Audio must be WAV format")
     try:
@@ -45,8 +45,8 @@ async def transcribe_audio(file: UploadFile = File(...), user: User = Depends(cu
 @router.post("/audio/translate")
 async def translate_audio(file: UploadFile = File(...), source_language: str = Form(default="vi"), target_language: str = Form(default="en"),
                          user: User = Depends(current_user)):
-    if not user.is_doctor:
-        raise HTTPException(403, "Only clinic staff can process clinical audio")
+    if not user.can_process_clinical_audio:
+        raise HTTPException(403, "Only doctors and clinic administrators can process clinical audio")
     if file.content_type not in {"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"}:
         raise HTTPException(415, "Audio must be WAV format")
     if source_language not in {"vi", "en"} or target_language not in {"vi", "en"} or source_language == target_language:
@@ -130,6 +130,8 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
         logger.exception("chat_provider_failed", error_type=type(exc).__name__, provider=body.provider or get_settings().default_model_provider)
         detail = f"AI provider request failed ({type(exc).__name__}): {str(exc)[:500]}" if get_settings().environment == "development" else "AI provider request failed"
         raise HTTPException(502, detail)
+    if user.role == "PATIENT":
+        answer = prevent_unverified_booking_claim(answer)
     session.add(Message(conversation_id=conversation_id, role="assistant", content=answer,
                         metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
                                        "ai_generated": llm_used, "llm_used": llm_used}))
@@ -166,9 +168,16 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
                 answer.append(system_answer)
                 yield f"data: {json.dumps({'token': system_answer}, ensure_ascii=False)}\n\n"
             elif llm_used:
-                async for token, model in provider.stream(messages, body.provider):
-                    answer.append(token)
-                    yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+                if user.role == "PATIENT":
+                    async for token, model in provider.stream(messages, body.provider):
+                        answer.append(token)
+                    safe_answer = prevent_unverified_booking_claim("".join(answer))
+                    answer = [safe_answer]
+                    yield f"data: {json.dumps({'token': safe_answer}, ensure_ascii=False)}\n\n"
+                else:
+                    async for token, model in provider.stream(messages, body.provider):
+                        answer.append(token)
+                        yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
             else:
                 model = "retrieval-only"
                 answer_text = format_retrieval_answer(hits)

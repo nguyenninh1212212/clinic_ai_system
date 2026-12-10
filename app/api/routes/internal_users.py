@@ -55,7 +55,7 @@ async def sync_user(user_id: UUID, body: UserSyncRequest,
         role = "STAFF"
         staff_category = "DOCTOR"
     elif source_role in {"ADMIN", "SUPER_ADMIN"}:
-        role = "ADMIN"
+        role = source_role
         staff_category = "MEDICAL_STAFF"
     else:
         role = "STAFF"
