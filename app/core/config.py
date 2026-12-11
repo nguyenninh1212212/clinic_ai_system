@@ -28,8 +28,8 @@ class Settings(BaseSettings):
     default_model_provider: Literal["cloud", "local"] = "cloud"
     local_base_url: str = ""
     local_api_key: SecretStr | None = None
-    local_llm_model: str = "gemma4:e2b"
-    local_vision_model: str = "gemma4:e2b"
+    local_llm_model: str = "gemma4:e4b"
+    local_vision_model: str = "gemma4:e4b"
     local_endpoint_embedding_model: str = "qwen3-embedding:0.6b"
     embedding_provider: Literal["cloud", "openai", "local", "bge_m3"] = "cloud"
     local_embedding_model: str = "BAAI/bge-m3"
@@ -51,6 +51,8 @@ class Settings(BaseSettings):
                                              validation_alias=AliasChoices("AWS_SECRET_ACCESS_KEY", "S3_SECRET_KEY"))
     rabbitmq_url: str = ""
     redis_url: str = ""
+    workflow_checkpoint_enabled: bool = True
+    workflow_checkpoint_pool_size: int = Field(default=5, ge=1, le=20)
     document_retention_days: int = 0
     cors_origins: str = "http://localhost:3000,http://localhost:5173"
 

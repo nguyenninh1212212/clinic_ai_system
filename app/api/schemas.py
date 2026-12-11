@@ -2,7 +2,7 @@ from datetime import datetime, time
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 
 class UserCreate(BaseModel):
@@ -57,6 +57,21 @@ class RagRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=20)
     patient_id: UUID | None = None
+    corpus: Literal["all", "medical_knowledge", "patient_records"] = "all"
+    document_type: str | None = Field(default=None, min_length=1, max_length=50)
+    date_from: datetime | None = None
+    date_to: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_date_range(self):
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise ValueError("date_from must be earlier than or equal to date_to")
+        return self
+
+
+class ClinicalAnalysisRequest(BaseModel):
+    patient_id: UUID
+    question: str = Field(min_length=1, max_length=4000)
 
 
 class ExecuteRequest(BaseModel):
@@ -66,6 +81,7 @@ class ExecuteRequest(BaseModel):
     patient_id: UUID | None = None
     document_id: UUID | None = None
     provider: Literal["cloud", "local"] | None = None
+    corpus: Literal["all", "medical_knowledge", "patient_records"] = "all"
 
 
 class KnowledgeBaseCreate(BaseModel):

@@ -197,9 +197,7 @@ async def retry_processing(document_id: UUID, background_tasks: BackgroundTasks,
     return {"success": True, "data": {"status": "PROCESSING"}, "metadata": {}}
 
 
-@router.get("/{document_id}/ocr-result")
-async def ocr_result(document_id: UUID, user: User = Depends(current_user),
-                     session: AsyncSession = Depends(get_session)):
+async def fetch_ocr_result(document_id: UUID, user: User, session: AsyncSession) -> dict:
     doc = await get_authorized_document(session, user, document_id)
     cache_key = f"ai:ocr:document:{doc.id}"
     cached = await get_json(cache_key)
@@ -217,6 +215,12 @@ async def ocr_result(document_id: UUID, user: User = Depends(current_user),
             "verified": bool(latest and latest.verified), "review_required": not bool(latest and latest.verified)}
     await set_json(cache_key, response, 30)
     return {"success": True, "data": response, "metadata": {"cache": "miss"}}
+
+
+@router.get("/{document_id}/ocr-result")
+async def ocr_result(document_id: UUID, user: User = Depends(current_user),
+                     session: AsyncSession = Depends(get_session)):
+    return await fetch_ocr_result(document_id, user, session)
 
 
 @router.post("/{document_id}/ocr-result/review")

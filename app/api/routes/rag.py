@@ -22,13 +22,15 @@ router = APIRouter(prefix="/rag", tags=["RAG"])
 async def rag_query(body: RagRequest, user: User = Depends(current_user),
                     session: AsyncSession = Depends(get_session)):
     try:
-        hits = await query_rag(session, user, body.query, body.top_k, body.patient_id)
+        hits = await query_rag(session, user, body.query, body.top_k, body.patient_id, body.corpus,
+                               body.document_type, body.date_from, body.date_to)
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
     return {"success": True, "data": {"answer_context": hits, "sources": deduplicate_sources(hits)},
-            "metadata": {"retrieval": "hybrid_semantic_reranked" if provider.can_embed else "keyword"}}
+            "metadata": {"retrieval": "hybrid_vector_fts_rrf_reranked" if provider.can_embed
+                         else "fts_keyword_reranked"}}
 
 
 @router.post("/knowledge-bases", status_code=201)

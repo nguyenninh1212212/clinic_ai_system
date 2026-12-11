@@ -3,10 +3,11 @@ import asyncio
 import hashlib
 import json
 import structlog
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (Document, DocumentChunk, DocumentShare, DoctorPatientRelationship,
@@ -17,6 +18,7 @@ from app.providers.reranker import reranker
 from app.infrastructure.cache import get_json, invalidate_rag_corpus, rag_corpus_version, set_json
 
 logger = structlog.get_logger(__name__)
+RRF_K = 60
 
 
 def split_chunks(text: str, size: int = 900, overlap: int = 120) -> list[str]:
@@ -82,8 +84,35 @@ async def index_document(session: AsyncSession, document: Document) -> int:
     return len(chunks)
 
 
+def reciprocal_rank_fusion(*ranked_lists: list[dict], top_k: int,
+                           rrf_k: int = RRF_K) -> list[dict]:
+    """Fuse ranked retrieval results while retaining their source metadata."""
+    fused: dict[tuple[str, str], dict] = {}
+    for results in ranked_lists:
+        seen: set[tuple[str, str]] = set()
+        for rank, hit in enumerate(results, start=1):
+            key = (str(hit.get("document_id", "")), str(hit.get("text", "")))
+            if key in seen:
+                continue
+            seen.add(key)
+            item = fused.setdefault(key, {**hit, "rrf_score": 0.0})
+            item["rrf_score"] += 1.0 / (rrf_k + rank)
+            for field in ("semantic_score", "keyword_score"):
+                if field in hit:
+                    item[field] = hit[field]
+    return sorted(fused.values(), key=lambda item: item["rrf_score"], reverse=True)[:top_k]
+
+
 async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 5,
-                    patient_id: UUID | None = None) -> list[dict]:
+                    patient_id: UUID | None = None, corpus: str = "all",
+                    document_type: str | None = None, date_from: datetime | None = None,
+                    date_to: datetime | None = None) -> list[dict]:
+    if corpus not in {"all", "medical_knowledge", "patient_records"}:
+        raise HTTPException(422, "Unsupported RAG corpus")
+    if corpus == "patient_records" and patient_id is None:
+        raise HTTPException(422, "patient_id is required for patient-record retrieval")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "date_from must be earlier than or equal to date_to")
     patient_id = await authorize_patient_context(session, user, patient_id)
     access_conditions = []
     if user.role == "PATIENT":
@@ -113,12 +142,24 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
     else:
         raise HTTPException(403, "RAG access is not enabled for this role")
 
+    if corpus == "medical_knowledge":
+        access_conditions.extend([Document.knowledge_base_id.is_not(None), Document.patient_id.is_(None)])
+    elif corpus == "patient_records":
+        access_conditions.append(Document.patient_id == patient_id)
+    if document_type:
+        access_conditions.append(func.lower(Document.document_type) == document_type.strip().lower())
+    if date_from:
+        access_conditions.append(Document.created_at >= date_from)
+    if date_to:
+        access_conditions.append(Document.created_at <= date_to)
+
     normalized_query = re.sub(r"\s+", " ", query).strip().casefold()
     query_hash = hashlib.sha256(normalized_query.encode("utf-8")).hexdigest()
     version = await rag_corpus_version()
     cache_key = "ai:rag:query:" + hashlib.sha256(json.dumps([
         str(user.id), user.role, user.staff_category, str(patient_id) if patient_id else None,
-        query_hash, top_k, version,
+        query_hash, top_k, corpus, document_type.strip().lower() if document_type else None,
+        date_from.isoformat() if date_from else None, date_to.isoformat() if date_to else None, version,
     ], separators=(",", ":")).encode("utf-8")).hexdigest()
     cached_hits = await get_json(cache_key)
     if isinstance(cached_hits, list):
@@ -134,11 +175,7 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
         )).all())
         return [hit for hit in cached_hits if UUID(hit["document_id"]) in visible_ids]
 
-    base = select(DocumentChunk.content, Document.id, Document.filename).join(
-        Document, Document.id == DocumentChunk.document_id).outerjoin(
-        KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id).where(
-        Document.status == "READY", or_(*access_conditions))
-    results = []
+    semantic_results = []
     if provider.can_embed:
         try:
             embeddings = await provider.embed([query])
@@ -159,19 +196,27 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
                 semantic = max(0.0, 1.0 - float(distance_value))
                 candidates.append({"text": content, "document_id": str(document_id),
                                    "filename": filename, "semantic_score": semantic})
-            results = await asyncio.to_thread(reranker.rerank, query, candidates, top_k)
-    if not results:
-        rows = (await session.execute(base.limit(100))).all()
-        terms = set(re.findall(r"[\w-]{3,}", query.lower()))
-        ranked = []
-        for content, document_id, filename in rows:
-            haystack = content.lower()
-            score = sum(term in haystack for term in terms) / max(1, len(terms))
-            if score:
-                ranked.append((score, content, document_id, filename))
-        for score, content, document_id, filename in sorted(ranked, key=lambda row: row[0], reverse=True)[:top_k]:
-            results.append({"text": content, "document_id": str(document_id),
-                            "filename": filename, "score": round(score, 4)})
+            semantic_results = candidates
+
+    # PostgreSQL FTS handles exact medical terms independently of embedding availability.
+    # The expression index is created by migration 0005.
+    search_vector = func.to_tsvector(literal_column("'simple'"), DocumentChunk.content)
+    search_query = func.plainto_tsquery(literal_column("'simple'"), query)
+    keyword_rank = func.ts_rank_cd(search_vector, search_query).label("keyword_score")
+    keyword_stmt = select(DocumentChunk.content, Document.id, Document.filename, keyword_rank).join(
+        Document, Document.id == DocumentChunk.document_id).outerjoin(
+        KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id).where(
+            Document.status == "READY", or_(*access_conditions), search_vector.op("@@")(search_query)
+        ).order_by(keyword_rank.desc()).limit(top_k * 5)
+    keyword_rows = (await session.execute(keyword_stmt)).all()
+    keyword_results = [{"text": content, "document_id": str(document_id), "filename": filename,
+                        "keyword_score": float(score)}
+                       for content, document_id, filename, score in keyword_rows]
+
+    fused = reciprocal_rank_fusion(semantic_results, keyword_results, top_k=top_k * 5)
+    results = await asyncio.to_thread(reranker.rerank, query, fused, top_k) if fused else []
+    for hit in results:
+        hit["source_corpus"] = corpus
     results = await annotate_verification(session, results)
     await set_json(cache_key, results, 30)
     return results

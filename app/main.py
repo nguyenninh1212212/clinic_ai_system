@@ -7,10 +7,15 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy import text
 from uuid import UUID, uuid4
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import engine
+from app.db.connection import to_psycopg_conninfo
 from app.api.routes import admin, appointments, auth, chat, internal_users, orchestration, rag, vision, users
 from app.modules import documents
 from app.db.models import AuditEvent
@@ -24,15 +29,36 @@ logger = structlog.get_logger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(application: FastAPI):
     secret = settings.jwt_secret.get_secret_value()
     if settings.environment.lower() == "production" and (len(secret) < 32 or "replace" in secret.lower() or "development" in secret.lower()):
         raise RuntimeError("Set a strong random JWT_SECRET before production startup")
-    logger.info("application_started", environment=settings.environment)
-    yield
-    await close_cache()
-    await engine.dispose()
-    logger.info("application_stopped")
+    checkpoint_pool = None
+    try:
+        if settings.workflow_checkpoint_enabled:
+            database_url = to_psycopg_conninfo(settings.database_url.get_secret_value())
+            checkpoint_pool = AsyncConnectionPool(
+                conninfo=database_url,
+                min_size=1,
+                max_size=settings.workflow_checkpoint_pool_size,
+                open=False,
+                kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+            )
+            await checkpoint_pool.open()
+            checkpointer = AsyncPostgresSaver(
+                checkpoint_pool, serde=JsonPlusSerializer(allowed_msgpack_modules=[]))
+            await checkpointer.setup()
+            application.state.workflow_checkpointer = checkpointer
+        else:
+            application.state.workflow_checkpointer = None
+        logger.info("application_started", environment=settings.environment)
+        yield
+    finally:
+        if checkpoint_pool is not None:
+            await checkpoint_pool.close()
+        await close_cache()
+        await engine.dispose()
+        logger.info("application_stopped")
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)

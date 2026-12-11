@@ -3,7 +3,7 @@ import secrets
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,10 +12,11 @@ from app.api.deps import current_user
 from app.api.schemas import ChatRequest, EmrDraftRequest
 from app.core.config import get_settings
 from app.db.models import Conversation, Message, User
-from app.db.session import SessionFactory, get_session
+from app.db.session import get_session
 from app.modules.chat import format_retrieval_answer, is_clinic_information_request, is_simple_retrieval_request, prepare_chat, prevent_unverified_booking_claim, sources_for, verified_system_answer
 from app.modules.triage import classify_patient_message
 from app.providers.ai import provider
+from app.agents.checkpoint import workflow_thread_id
 
 router = APIRouter(tags=["chat"])
 logger = structlog.get_logger(__name__)
@@ -101,9 +102,8 @@ def verify_authorized_context(body: ChatRequest, service_token: str | None) -> N
         raise HTTPException(403, "Verified record context must come from the clinic backend")
 
 
-@router.post("/chat")
-async def chat(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
-               service_token: str | None = Header(default=None, alias="X-Service-Token")):
+async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
+                       service_token: str | None = None) -> dict:
     try:
         verify_authorized_context(body, service_token)
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
@@ -142,8 +142,31 @@ async def chat(body: ChatRequest, user: User = Depends(current_user), session: A
             "metadata": {"model": model, "sources": sources_for(hits), "triage": triage, "llm_used": llm_used}}
 
 
+@router.post("/chat")
+async def chat(body: ChatRequest, request: Request, user: User = Depends(current_user),
+               session: AsyncSession = Depends(get_session),
+               service_token: str | None = Header(default=None, alias="X-Service-Token")):
+    from app.agents.workflow import execute_workflow
+
+    return await execute_workflow(
+        task="CHAT", message=body.message,
+        conversation_id=str(body.conversation_id) if body.conversation_id else None,
+        patient_id=str(body.patient_id) if body.patient_id else None,
+        document_id=None, provider_name=body.provider, user=user, session=session,
+        checkpointer=getattr(request.app.state, "workflow_checkpointer", None),
+        chat_options={
+            "use_rag": body.use_rag, "use_llm": body.use_llm,
+            "thinking_mode": body.thinking_mode,
+            "available_specialties": body.available_specialties,
+            "document_ids": [str(item) for item in body.document_ids],
+            "authorized_context": body.authorized_context,
+        },
+        service_token=service_token,
+    )
+
+
 @router.post("/chat/stream")
-async def chat_stream(body: ChatRequest, user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
+async def chat_stream(body: ChatRequest, request: Request, user: User = Depends(current_user), session: AsyncSession = Depends(get_session),
                       service_token: str | None = Header(default=None, alias="X-Service-Token")):
     try:
         verify_authorized_context(body, service_token)
@@ -157,49 +180,28 @@ async def chat_stream(body: ChatRequest, user: User = Depends(current_user), ses
         triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if llm_used and user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
-    owner_id = user.id
+    from app.agents.workflow import create_streaming_chat_workflow
+    workflow = create_streaming_chat_workflow(
+        user=user, messages=messages, conversation_id=conversation_id, body=body,
+        hits=hits, system_answer=system_answer, llm_used=llm_used, triage=triage,
+        checkpointer=getattr(request.app.state, "workflow_checkpointer", None),
+    )
 
     async def event_stream():
-        answer = []
-        model = "unknown"
-        try:
-            if system_answer:
-                model = "clinic-backend"
-                answer.append(system_answer)
-                yield f"data: {json.dumps({'token': system_answer}, ensure_ascii=False)}\n\n"
-            elif llm_used:
-                if user.role == "PATIENT":
-                    async for token, model in provider.stream(messages, body.provider):
-                        answer.append(token)
-                    safe_answer = prevent_unverified_booking_claim("".join(answer))
-                    answer = [safe_answer]
-                    yield f"data: {json.dumps({'token': safe_answer}, ensure_ascii=False)}\n\n"
-                else:
-                    async for token, model in provider.stream(messages, body.provider):
-                        answer.append(token)
-                        yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
-            else:
-                model = "retrieval-only"
-                answer_text = format_retrieval_answer(hits)
-                answer.append(answer_text)
-                yield f"data: {json.dumps({'token': answer_text}, ensure_ascii=False)}\n\n"
-        except PermissionError:
-            yield f"event: error\ndata: {json.dumps({'code': 'DATA_SHARING_DISABLED'})}\n\n"
-            return
-        except RuntimeError:
-            yield f"event: error\ndata: {json.dumps({'code': 'MODEL_PROVIDER_UNAVAILABLE'})}\n\n"
-            return
-        except Exception as exc:
-            logger.exception("chat_stream_failed", error_type=type(exc).__name__)
-            detail = f"{type(exc).__name__}: {str(exc)[:500]}" if get_settings().environment == "development" else "AI provider request failed"
-            yield f"event: error\ndata: {json.dumps({'code': 'AI_PROVIDER_ERROR', 'message': detail}, ensure_ascii=False)}\n\n"
-            return
-        async with SessionFactory() as db:
-            db.add(Message(conversation_id=conversation_id, role="assistant", content="".join(answer),
-                           metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
-                                          "ai_generated": llm_used, "llm_used": llm_used}))
-            await db.commit()
-        yield f"event: done\ndata: {json.dumps({'conversation_id': str(conversation_id), 'sources': sources_for(hits), 'model': model, 'triage': triage, 'llm_used': llm_used}, ensure_ascii=False)}\n\n"
+        thread_id = workflow_thread_id(user.id, conversation_id)
+        async for event in workflow.astream(
+            {"task": "CHAT", "user_role": user.role},
+            config={"recursion_limit": 4, "configurable": {"thread_id": thread_id}},
+            stream_mode="custom", durability="exit",
+        ):
+            event_type = event.get("type")
+            if event_type == "token":
+                yield f"data: {json.dumps({'token': event['token']}, ensure_ascii=False)}\n\n"
+            elif event_type == "error":
+                yield f"event: error\ndata: {json.dumps({'code': event['code']})}\n\n"
+            elif event_type == "done":
+                details = {key: value for key, value in event.items() if key != "type"}
+                yield f"event: done\ndata: {json.dumps(details, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -251,10 +253,18 @@ async def conversation_messages(conversation_id: UUID, user: User = Depends(curr
 
 
 @router.delete("/conversations/{conversation_id}", status_code=204)
-async def delete_conversation(conversation_id: UUID, user: User = Depends(current_user),
+async def delete_conversation(conversation_id: UUID, request: Request, user: User = Depends(current_user),
                               session: AsyncSession = Depends(get_session)):
     conversation = await session.get(Conversation, conversation_id)
     if not conversation or conversation.owner_id != user.id:
         raise HTTPException(404, "Conversation not found")
+    checkpointer = getattr(request.app.state, "workflow_checkpointer", None)
+    if checkpointer is not None:
+        try:
+            await checkpointer.adelete_thread(workflow_thread_id(user.id, conversation_id))
+        except Exception as exc:
+            logger.error("workflow_checkpoint_delete_failed", user_id=str(user.id),
+                         conversation_id=str(conversation_id), error_type=type(exc).__name__)
+            raise HTTPException(503, "Conversation workflow data could not be deleted") from exc
     await session.delete(conversation)
     await session.commit()
