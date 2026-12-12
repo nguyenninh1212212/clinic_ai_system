@@ -44,16 +44,35 @@ def create_streaming_chat_workflow(*, user: User, messages: list[dict[str, str]]
         writer = get_stream_writer()
         answer: list[str] = []
         model = "unknown"
+        agents = None
         try:
             if system_answer:
                 model = "clinic-backend"
                 answer.append(system_answer)
                 writer({"type": "token", "token": system_answer})
             elif llm_used:
-                async for token, model in provider.stream(messages, body.provider):
-                    answer.append(token)
-                    if user.role != "PATIENT":
+                if user.role == "STAFF":
+                    from app.agents.staff_collaboration import run_staff_collaboration
+
+                    async def emit_review_token(token: str) -> None:
                         writer({"type": "token", "token": token})
+
+                    result = await run_staff_collaboration(
+                        question=body.message,
+                        messages=messages,
+                        provider_name=body.provider,
+                        thinking_mode=body.thinking_mode,
+                        is_doctor=user.is_doctor,
+                        stream_token=emit_review_token,
+                    )
+                    answer = [result["final_answer"]]
+                    model = f"{result['specialist_model']} + {result['reviewer_model']}"
+                    agents = result["agents"]
+                else:
+                    async for token, model in provider.stream(messages, body.provider):
+                        answer.append(token)
+                        if user.role != "PATIENT":
+                            writer({"type": "token", "token": token})
                 if user.role == "PATIENT":
                     safe_answer = prevent_unverified_booking_claim("".join(answer))
                     answer = [safe_answer]
@@ -78,10 +97,11 @@ def create_streaming_chat_workflow(*, user: User, messages: list[dict[str, str]]
         async with SessionFactory() as db:
             db.add(Message(conversation_id=conversation_id, role="assistant", content=final_text,
                            metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
-                                          "ai_generated": llm_used, "llm_used": llm_used}))
+                                          "ai_generated": llm_used, "llm_used": llm_used,
+                                          **({"agents": agents} if agents else {})}))
             await db.commit()
         writer({"type": "done", "conversation_id": str(conversation_id), "sources": sources_for(hits),
-                "model": model, "triage": triage, "llm_used": llm_used})
+                "model": model, "triage": triage, "llm_used": llm_used, "agents": agents})
         return {"execution_status": "completed"}
 
     async def unsupported(state: WorkflowState) -> dict[str, Any]:

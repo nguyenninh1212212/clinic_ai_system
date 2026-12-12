@@ -3,11 +3,14 @@ import json
 from uuid import UUID
 
 import aio_pika
+import structlog
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.modules.documents import process_document
 from app.modules.job_queue import QUEUE_NAME
+
+logger = structlog.get_logger(__name__)
 
 
 async def main() -> None:
@@ -23,7 +26,11 @@ async def main() -> None:
         async for message in iterator:
             async with message.process(requeue=True):
                 payload = json.loads(message.body)
-                await process_document(UUID(payload["document_id"]))
+                document_id = UUID(payload["document_id"])
+                logger.info("document_queue_message_received", document_id=str(document_id),
+                            redelivered=message.redelivered)
+                await process_document(document_id)
+                logger.info("document_queue_message_processed", document_id=str(document_id))
 
 
 if __name__ == "__main__":

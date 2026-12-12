@@ -1,1 +1,1 @@
-"""LangGraph workflows for policy-controlled AI task routing."""
+"""LangGraph workflows for policy-controlled routing and staff agent collaboration."""

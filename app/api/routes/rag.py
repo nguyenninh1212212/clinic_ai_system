@@ -69,7 +69,7 @@ async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(
 async def list_knowledge_bases(page: int = Query(default=1, ge=1), limit: int = Query(default=10, ge=1, le=100),
                                user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     if user.role == "PATIENT":
-        allowed = ["PUBLIC", "APPROVED"]
+        allowed = ["PUBLIC", "APPROVED", "HOSPITAL"]
     elif user.is_doctor:
         allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]
     elif user.role in {"STAFF", "MANAGER"}:
@@ -95,7 +95,7 @@ async def list_knowledge_documents(knowledge_base_id: UUID, user: User = Depends
     kb = await session.get(KnowledgeBase, knowledge_base_id)
     if not kb or (kb.owner_id is not None and kb.owner_id != user.id):
         raise HTTPException(404, "Knowledge base not found")
-    if user.role == "PATIENT" and kb.visibility not in {"PUBLIC", "APPROVED"}:
+    if user.role == "PATIENT" and kb.visibility not in {"PUBLIC", "APPROVED", "HOSPITAL"}:
         raise HTTPException(404, "Knowledge base not found")
     if kb.visibility == "DOCTOR_INTERNAL" and not (
         kb.owner_id == user.id and (user.is_doctor or user.role in {"ADMIN", "SUPER_ADMIN"})

@@ -131,12 +131,29 @@ async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
         llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (not body.use_rag or bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
         )
+        agents = None
         if system_answer:
             answer, model, triage = system_answer, "clinic-backend", None
         elif llm_used:
             if progress_callback:
                 await progress_callback("generation", "Đang soạn tin nhắn…")
-            answer, model = await provider.generate(messages, body.provider, body.thinking_mode)
+            if user.role == "STAFF":
+                from app.agents.staff_collaboration import run_staff_collaboration
+                if progress_callback:
+                    await progress_callback("agents", "Đang điều phối các tác tử chuyên môn")
+                result = await run_staff_collaboration(
+                    question=body.message,
+                    messages=messages,
+                    provider_name=body.provider,
+                    thinking_mode=body.thinking_mode,
+                    is_doctor=user.is_doctor,
+                    progress_callback=progress_callback,
+                )
+                answer = result["final_answer"]
+                model = f"{result['specialist_model']} + {result['reviewer_model']}"
+                agents = result["agents"]
+            else:
+                answer, model = await provider.generate(messages, body.provider, body.thinking_mode)
             triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
         else:
             answer, model, triage = format_retrieval_answer(hits), "retrieval-only", None
@@ -156,12 +173,14 @@ async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
         answer = prevent_unverified_booking_claim(answer)
     session.add(Message(conversation_id=conversation_id, role="assistant", content=answer,
                         metadata_json={"model": model, "sources": sources_for(hits), "triage": triage,
-                                       "ai_generated": llm_used, "llm_used": llm_used}))
+                                       "ai_generated": llm_used, "llm_used": llm_used,
+                                       **({"agents": agents} if agents else {})}))
     await session.commit()
     return {"success": True, "data": {"conversation_id": str(conversation_id), "answer": answer,
             "disclaimer": "AI-generated information; not a diagnosis or substitute for professional care.",
             "triage": triage, "llm_used": llm_used},
-            "metadata": {"model": model, "sources": sources_for(hits), "triage": triage, "llm_used": llm_used}}
+            "metadata": {"model": model, "sources": sources_for(hits), "triage": triage, "llm_used": llm_used,
+                         **({"agents": agents} if agents else {})}}
 
 
 @router.post("/chat")

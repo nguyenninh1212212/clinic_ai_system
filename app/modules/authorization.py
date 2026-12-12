@@ -26,7 +26,7 @@ async def can_access_document(session: AsyncSession, user: User, document: Docum
         return True
     if document.knowledge_base_id:
         kb = await session.get(KnowledgeBase, document.knowledge_base_id)
-        if kb and ((user.role == "PATIENT" and kb.visibility in {"PUBLIC", "APPROVED"} and kb.owner_id is None) or
+        if kb and ((user.role == "PATIENT" and kb.visibility in SHARED_KNOWLEDGE_VISIBILITIES and kb.owner_id is None) or
                    (user.is_doctor and kb.visibility in SHARED_KNOWLEDGE_VISIBILITIES and kb.owner_id is None) or
                    (user.role in {"STAFF", "MANAGER", "ADMIN", "SUPER_ADMIN"}
                     and kb.visibility in SHARED_KNOWLEDGE_VISIBILITIES and kb.owner_id is None) or

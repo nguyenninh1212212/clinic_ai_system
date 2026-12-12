@@ -2,6 +2,7 @@ import re
 import asyncio
 import hashlib
 import json
+import time
 import structlog
 from datetime import datetime
 from uuid import UUID
@@ -65,17 +66,27 @@ async def annotate_verification(session: AsyncSession, hits: list[dict]) -> list
 
 async def index_document(session: AsyncSession, document: Document) -> int:
     if not document.extracted_text:
+        logger.warning("rag_document_has_no_extracted_text", document_id=str(document.id))
         return 0
     existing = list((await session.scalars(select(DocumentChunk).where(DocumentChunk.document_id == document.id))).all())
     for row in existing:
         await session.delete(row)
     chunks = split_chunks(document.extracted_text)
     vectors = []
+    embedding_started = time.monotonic()
     if provider.can_embed:
         try:
             vectors = await provider.embed(chunks)
         except Exception as exc:
-            logger.warning("rag_document_embedding_unavailable", error_type=type(exc).__name__)
+            logger.warning("rag_document_embedding_unavailable", document_id=str(document.id),
+                           chunk_count=len(chunks), error_type=type(exc).__name__)
+    else:
+        logger.warning("rag_document_embedding_not_configured", document_id=str(document.id),
+                       chunk_count=len(chunks))
+    embedded_count = min(len(vectors), len(chunks))
+    logger.info("rag_document_embedding_finished", document_id=str(document.id),
+                chunk_count=len(chunks), embedded_chunks=embedded_count,
+                duration_ms=round((time.monotonic() - embedding_started) * 1000))
     for idx, content in enumerate(chunks):
         session.add(DocumentChunk(document_id=document.id, chunk_index=idx, content=content,
                                   embedding=vectors[idx] if idx < len(vectors) else None))
@@ -118,7 +129,9 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
     if user.role == "PATIENT":
         shared_ids = select(DocumentShare.document_id).where(DocumentShare.user_id == user.id)
         access_conditions.extend([Document.owner_id == user.id, Document.id.in_(shared_ids),
-                                  KnowledgeBase.visibility.in_(["PUBLIC", "APPROVED"])])
+                                  and_(KnowledgeBase.visibility.in_(
+                                      ["PUBLIC", "APPROVED", "HOSPITAL"]),
+                                      KnowledgeBase.owner_id.is_(None))])
     elif user.is_doctor:
         relationship_ids = select(DoctorPatientRelationship.patient_id).where(
             DoctorPatientRelationship.doctor_id == user.id, DoctorPatientRelationship.active.is_(True))

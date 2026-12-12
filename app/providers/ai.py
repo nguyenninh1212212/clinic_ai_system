@@ -134,11 +134,16 @@ class AIProvider:
         if not client:
             return []
         vectors = []
-        for offset in range(0, len(texts), 64):
-            kwargs = {"model": model, "input": texts[offset:offset + 64]}
+        # Smaller batches keep local Ollama memory and per-request latency bounded.
+        batch_size = 16 if embedding_provider == "local" else 64
+        for offset in range(0, len(texts), batch_size):
+            kwargs = {"model": model, "input": texts[offset:offset + batch_size]}
             if embedding_provider != "local":
                 kwargs["dimensions"] = self.settings.embedding_dimensions
-            result = await client.embeddings.create(**kwargs)
+            # Bound a stalled local embedding request instead of leaving the
+            # document worker's RabbitMQ delivery unacked for the SDK's default timeout.
+            request_client = client.with_options(timeout=120.0) if embedding_provider == "local" else client
+            result = await request_client.embeddings.create(**kwargs)
             vectors.extend(item.embedding for item in result.data)
         return vectors
 

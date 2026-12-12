@@ -1,4 +1,5 @@
 import asyncio
+import time
 import uuid
 from pathlib import Path
 from uuid import UUID
@@ -7,6 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Up
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+import structlog
 
 from app.api.deps import current_user
 from app.core.config import get_settings
@@ -21,6 +23,7 @@ from app.providers.ocr import ocr_provider
 from app.modules.job_queue import enqueue_document
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+logger = structlog.get_logger(__name__)
 ALLOWED = {".pdf", ".png", ".jpg", ".jpeg", ".docx"}
 
 
@@ -30,9 +33,12 @@ extract_fields = ocr_provider.extract_structured_data
 
 
 async def process_document(document_id) -> None:
+    started = time.monotonic()
+    logger.info("document_processing_started", document_id=str(document_id))
     async with SessionFactory() as session:
         document = await session.get(Document, document_id)
         if not document:
+            logger.warning("document_processing_record_missing", document_id=str(document_id))
             return
         await invalidate(f"ai:ocr:document:{document.id}")
         job = await session.scalar(select(DocumentProcessingJob).where(
@@ -41,6 +47,7 @@ async def process_document(document_id) -> None:
             job.status = "PROCESSING"
             await session.commit()
         try:
+            logger.info("document_storage_download_started", document_id=str(document.id))
             local_path, temporary = await asyncio.to_thread(storage.ensure_local, document.storage_path)
             try:
                 text, confidence = await asyncio.to_thread(ocr_provider.extract_text, local_path,
@@ -48,19 +55,33 @@ async def process_document(document_id) -> None:
             finally:
                 if temporary:
                     Path(local_path).unlink(missing_ok=True)
+            logger.info("document_ocr_finished", document_id=str(document.id),
+                        extracted_characters=len(text), confidence=confidence)
             kind = classify_document(text)
             document.extracted_text = text
             document.document_type = kind
-            document.status = "READY"
             session.add(OCRResult(document_id=document.id, extracted_text=text,
                                   structured_data=extract_fields(text), confidence=confidence,
                                   document_type=kind))
+            await session.flush()
+            chunk_count = await index_document(session, document)
+            document.status = "READY"
             if job:
                 job.status = "COMPLETED"
-            await session.flush()
-            await index_document(session, document)
+            await session.commit()
             await invalidate(f"ai:ocr:document:{document.id}")
+            logger.info("document_processing_completed", document_id=str(document.id),
+                        chunk_count=chunk_count, duration_ms=round((time.monotonic() - started) * 1000))
         except Exception as exc:
+            await session.rollback()
+            document = await session.get(Document, document_id)
+            job = await session.scalar(select(DocumentProcessingJob).where(
+                DocumentProcessingJob.document_id == document_id).order_by(
+                    DocumentProcessingJob.created_at.desc()))
+            if not document:
+                logger.exception("document_processing_failed_record_missing", document_id=str(document_id),
+                                 error_type=type(exc).__name__)
+                return
             document.status = "FAILED"
             if job:
                 job.status = "FAILED"
@@ -70,6 +91,9 @@ async def process_document(document_id) -> None:
                                   confidence=0.0, document_type="UNKNOWN"))
             await session.commit()
             await invalidate(f"ai:ocr:document:{document.id}")
+            logger.exception("document_processing_failed", document_id=str(document.id),
+                             error_type=type(exc).__name__,
+                             duration_ms=round((time.monotonic() - started) * 1000))
 
 
 @router.post("/upload", status_code=202)
