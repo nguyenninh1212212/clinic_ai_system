@@ -147,7 +147,7 @@ def create_staff_collaboration_workflow(stream_token=None, progress_callback=Non
         return {
             "final_answer": answer,
             "reviewer_model": model_name,
-            "agents": [state["specialist"], "policy_evidence_reviewer"],
+            "agents": [state["specialist_label"], "Tác tử rà soát chính sách và nguồn"],
         }
 
     graph = StateGraph(StaffCollaborationState)
