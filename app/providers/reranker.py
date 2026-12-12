@@ -1,6 +1,12 @@
+import os
 import re
+from pathlib import Path
+
+import structlog
 
 from app.core.config import get_settings
+
+logger = structlog.get_logger(__name__)
 
 
 class HybridReranker:
@@ -9,20 +15,32 @@ class HybridReranker:
     def __init__(self) -> None:
         self._model = None
         self._model_name = ""
+        self._warned_model = ""
 
     def rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
         model_name = get_settings().reranker_model.strip()
         if model_name:
             try:
+                settings = get_settings()
+                os.environ.setdefault("HF_HOME", str(Path(settings.hf_home).resolve()))
                 from sentence_transformers import CrossEncoder
-            except ImportError as exc:
-                raise RuntimeError("Install requirements-ml.txt to use the configured cross-encoder reranker") from exc
-            if self._model is None or self._model_name != model_name:
-                self._model = CrossEncoder(model_name)
-                self._model_name = model_name
-            scores = self._model.predict([(query, item.get("text", "")) for item in candidates])
-            ranked = [{**item, "score": float(score)} for item, score in zip(candidates, scores)]
-            return sorted(ranked, key=lambda item: item["score"], reverse=True)[:top_k]
+                if self._model is None or self._model_name != model_name:
+                    self._model = CrossEncoder(model_name)
+                    self._model_name = model_name
+                pairs = [(query, item.get("text", "")) for item in candidates]
+                scores = self._model.predict(
+                    pairs,
+                    batch_size=16,
+                    show_progress_bar=False,
+                )
+                ranked = [{**item, "score": float(score)} for item, score in zip(candidates, scores)]
+                return sorted(ranked, key=lambda item: item["score"], reverse=True)[:top_k]
+            except Exception as exc:
+                self._model = None
+                if self._warned_model != model_name:
+                    logger.warning("reranker_unavailable_using_lexical_fallback", model=model_name,
+                                   error_type=type(exc).__name__)
+                    self._warned_model = model_name
         terms = set(re.findall(r"[\w-]{3,}", query.lower()))
         max_rrf = max((float(item.get("rrf_score", 0.0)) for item in candidates), default=0.0)
         ranked = []

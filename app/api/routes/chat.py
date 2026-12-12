@@ -1,5 +1,6 @@
 import json
 import secrets
+import httpx
 from uuid import UUID
 
 import structlog
@@ -102,13 +103,30 @@ def verify_authorized_context(body: ChatRequest, service_token: str | None) -> N
         raise HTTPException(403, "Verified record context must come from the clinic backend")
 
 
+def workflow_progress_reporter(job_id: str | None, token: str | None):
+    settings = get_settings()
+    configured_secret = settings.user_sync_secret.get_secret_value().strip() if settings.user_sync_secret else ""
+    callback_url = settings.workflow_progress_callback_url.strip()
+    if not job_id or not callback_url or not configured_secret or not secrets.compare_digest(token or "", configured_secret):
+        return None
+
+    async def report(stage: str, label: str) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.post(callback_url, headers={"X-Workflow-Progress-Token": configured_secret},
+                                  json={"job_id": job_id, "stage": stage, "label": label})
+        except Exception as exc:
+            logger.debug("workflow_progress_callback_unavailable", error_type=type(exc).__name__)
+    return report
+
+
 async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
-                       service_token: str | None = None) -> dict:
+                       service_token: str | None = None, progress_callback=None) -> dict:
     try:
         verify_authorized_context(body, service_token)
         conversation_id, messages, hits = await prepare_chat(session, user, body.message,
                                                               body.conversation_id, body.patient_id, body.use_rag,
-                                                              body.document_ids, body.authorized_context)
+                                                              body.document_ids, body.authorized_context, progress_callback)
         system_answer = verified_system_answer(body.authorized_context) if user.role == "PATIENT" else None
         llm_used = not system_answer and (user.role == "PATIENT" or (body.use_llm and (not body.use_rag or bool(body.document_ids) or
                                      not is_simple_retrieval_request(body.message)))
@@ -116,10 +134,14 @@ async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
         if system_answer:
             answer, model, triage = system_answer, "clinic-backend", None
         elif llm_used:
+            if progress_callback:
+                await progress_callback("generation", "Đang soạn tin nhắn…")
             answer, model = await provider.generate(messages, body.provider, body.thinking_mode)
             triage = await classify_patient_message(body.message, body.available_specialties, body.provider) if user.role == "PATIENT" and not is_clinic_information_request(body.message) else None
         else:
             answer, model, triage = format_retrieval_answer(hits), "retrieval-only", None
+        if progress_callback:
+            await progress_callback("saving", "Đang lưu câu trả lời và nguồn tham khảo")
     except PermissionError as exc:
         raise HTTPException(503, str(exc))
     except RuntimeError as exc:
@@ -145,7 +167,9 @@ async def chat_service(body: ChatRequest, user: User, session: AsyncSession,
 @router.post("/chat")
 async def chat(body: ChatRequest, request: Request, user: User = Depends(current_user),
                session: AsyncSession = Depends(get_session),
-               service_token: str | None = Header(default=None, alias="X-Service-Token")):
+               service_token: str | None = Header(default=None, alias="X-Service-Token"),
+               workflow_job_id: str | None = Header(default=None, alias="X-Workflow-Job-Id"),
+               workflow_progress_token: str | None = Header(default=None, alias="X-Workflow-Progress-Token")):
     from app.agents.workflow import execute_workflow
 
     return await execute_workflow(
@@ -162,6 +186,7 @@ async def chat(body: ChatRequest, request: Request, user: User = Depends(current
             "authorized_context": body.authorized_context,
         },
         service_token=service_token,
+        progress_callback=workflow_progress_reporter(workflow_job_id, workflow_progress_token),
     )
 
 

@@ -17,8 +17,10 @@ async def permissions(user: User = Depends(current_user)):
     role_permissions = {
         "PATIENT": ["chat", "rag_public", "documents_own", "vision_own", "appointments_own"],
         "STAFF_DOCTOR": ["chat", "rag_clinical", "documents_authorized", "vision_authorized", "appointments_manage"],
-        "STAFF": ["appointments_assigned"],
-        "ADMIN": ["platform_admin"],
+        "STAFF": ["chat", "rag_shared", "rag_private", "documents_own", "appointments_assigned"],
+        "MANAGER": ["chat", "rag_shared", "rag_private", "documents_own", "appointments_assigned"],
+        "ADMIN": ["chat", "rag_shared", "rag_private", "documents_own", "platform_admin"],
+        "SUPER_ADMIN": ["chat", "rag_shared", "rag_private", "documents_own", "platform_admin"],
     }
     permission_key = "STAFF_DOCTOR" if user.is_doctor else user.role
     return {"success": True, "data": {"role": user.role, "staff_category": user.staff_category,

@@ -15,7 +15,7 @@ from app.db.models import (Document, DocumentProcessingJob, DocumentShare, Docto
 from app.db.session import SessionFactory, get_session
 from app.infrastructure.storage import storage
 from app.infrastructure.cache import get_json, invalidate, invalidate_rag_corpus, set_json
-from app.modules.authorization import get_authorized_document
+from app.modules.authorization import can_manage_knowledge_base, get_authorized_document
 from app.modules.rag import index_document
 from app.providers.ocr import ocr_provider
 from app.modules.job_queue import enqueue_document
@@ -98,7 +98,7 @@ async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = 
     if knowledge_base_id:
         from app.db.models import KnowledgeBase
         kb = await session.get(KnowledgeBase, knowledge_base_id)
-        if not kb or (user.role != "ADMIN" and kb.owner_id != user.id):
+        if not kb or not can_manage_knowledge_base(user, kb):
             raise HTTPException(403, "Only the knowledge-base owner can add documents")
         if user.role == "PATIENT" and kb.visibility not in {"PUBLIC", "APPROVED"}:
             raise HTTPException(403, "Patients can only add documents to approved bases")

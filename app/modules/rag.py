@@ -127,18 +127,25 @@ async def query_rag(session: AsyncSession, user: User, query: str, top_k: int = 
                                            KnowledgeBase.owner_id.is_(None)),
                                       and_(KnowledgeBase.visibility == "DOCTOR_INTERNAL",
                                            KnowledgeBase.owner_id == user.id)),
-                                  Document.id.in_(shared_ids)])
+                                  Document.id.in_(shared_ids),
+                                  and_(Document.owner_id == user.id, Document.patient_id.is_(None))])
         if patient_id:
             access_conditions.append(Document.patient_id == patient_id)
         else:
             access_conditions.append(Document.patient_id.in_(relationship_ids))
-    elif user.role in {"STAFF", "MANAGER"}:
+    elif user.role in {"STAFF", "MANAGER", "ADMIN", "SUPER_ADMIN"}:
         shared_ids = select(DocumentShare.document_id).where(DocumentShare.user_id == user.id)
-        access_conditions.append(or_(and_(KnowledgeBase.visibility.in_(
-            ["PUBLIC", "APPROVED", "HOSPITAL"]), KnowledgeBase.owner_id.is_(None)),
-            Document.id.in_(shared_ids)))
-    elif user.role == "ADMIN":
-        access_conditions.append(Document.id.is_not(None))
+        access_conditions.append(or_(
+            and_(KnowledgeBase.visibility.in_(
+                ["PUBLIC", "APPROVED", "HOSPITAL"]), KnowledgeBase.owner_id.is_(None)),
+            and_(KnowledgeBase.visibility == "STAFF_INTERNAL", KnowledgeBase.owner_id == user.id),
+            and_(KnowledgeBase.visibility == "DOCTOR_INTERNAL", KnowledgeBase.owner_id == user.id),
+            and_(Document.owner_id == user.id, Document.patient_id.is_(None)),
+            Document.id.in_(shared_ids),
+            *([Document.patient_id == patient_id]
+              if user.role in {"ADMIN", "SUPER_ADMIN"} and corpus == "patient_records" and patient_id
+              else []),
+        ))
     else:
         raise HTTPException(403, "RAG access is not enabled for this role")
 

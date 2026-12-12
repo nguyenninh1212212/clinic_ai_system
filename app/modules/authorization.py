@@ -6,9 +6,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Document, DocumentShare, DoctorPatientRelationship, KnowledgeBase, User
 
+ADMIN_ROLES = {"ADMIN", "SUPER_ADMIN"}
+SHARED_KNOWLEDGE_VISIBILITIES = {"PUBLIC", "APPROVED", "HOSPITAL"}
+
+
+def can_manage_knowledge_base(user: User, knowledge_base: KnowledgeBase) -> bool:
+    if knowledge_base.owner_id == user.id:
+        return True
+    return (user.role in ADMIN_ROLES and knowledge_base.owner_id is None
+            and knowledge_base.visibility in SHARED_KNOWLEDGE_VISIBILITIES)
+
 
 async def can_access_document(session: AsyncSession, user: User, document: Document) -> bool:
-    if user.role == "ADMIN" or document.owner_id == user.id:
+    if document.owner_id == user.id:
         return True
     shared = await session.scalar(select(DocumentShare.id).where(
         DocumentShare.document_id == document.id, DocumentShare.user_id == user.id))
@@ -17,10 +27,12 @@ async def can_access_document(session: AsyncSession, user: User, document: Docum
     if document.knowledge_base_id:
         kb = await session.get(KnowledgeBase, document.knowledge_base_id)
         if kb and ((user.role == "PATIENT" and kb.visibility in {"PUBLIC", "APPROVED"} and kb.owner_id is None) or
-                   (user.is_doctor and kb.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} and kb.owner_id is None) or
-                   (user.role in {"STAFF", "MANAGER"} and kb.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} and kb.owner_id is None) or
+                   (user.is_doctor and kb.visibility in SHARED_KNOWLEDGE_VISIBILITIES and kb.owner_id is None) or
+                   (user.role in {"STAFF", "MANAGER", "ADMIN", "SUPER_ADMIN"}
+                    and kb.visibility in SHARED_KNOWLEDGE_VISIBILITIES and kb.owner_id is None) or
                    (user.is_doctor and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id == user.id) or
-                   (user.role == "ADMIN")):
+                   (user.role in {"STAFF", "MANAGER", "ADMIN", "SUPER_ADMIN"}
+                    and kb.visibility == "STAFF_INTERNAL" and kb.owner_id == user.id)):
             return True
     if user.is_doctor and document.patient_id:
         return bool(await session.scalar(select(DoctorPatientRelationship.id).where(
@@ -49,6 +61,6 @@ async def authorize_patient_context(session: AsyncSession, user: User, patient_i
             DoctorPatientRelationship.active.is_(True)))
         if allowed:
             return patient_id
-    if user.role == "ADMIN":
+    if user.role in ADMIN_ROLES:
         return patient_id
     raise HTTPException(403, "You are not authorized for this patient context")

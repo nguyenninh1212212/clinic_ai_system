@@ -99,7 +99,8 @@ def create_streaming_chat_workflow(*, user: User, messages: list[dict[str, str]]
     return graph.compile(checkpointer=checkpointer)
 
 
-def create_workflow(user: User, session: AsyncSession, checkpointer=None, service_token: str | None = None):
+def create_workflow(user: User, session: AsyncSession, checkpointer=None, service_token: str | None = None,
+                    progress_callback=None):
     """Build a request-scoped graph; user/session stay outside serializable graph state."""
     try:
         from langgraph.graph import END, START, StateGraph
@@ -123,7 +124,7 @@ def create_workflow(user: User, session: AsyncSession, checkpointer=None, servic
             available_specialties=state.get("available_specialties", []),
             document_ids=state.get("document_ids", []),
             authorized_context=state.get("authorized_context"),
-        ), user, session, service_token)
+        ), user, session, service_token, progress_callback)
         return {"final_response": response, "execution_status": "completed"}
 
     async def doctor_agent(state: WorkflowState) -> dict[str, Any]:
@@ -135,7 +136,7 @@ def create_workflow(user: User, session: AsyncSession, checkpointer=None, servic
             available_specialties=state.get("available_specialties", []),
             document_ids=state.get("document_ids", []),
             authorized_context=state.get("authorized_context"),
-        ), user, session, service_token)
+        ), user, session, service_token, progress_callback)
         return {"final_response": response, "execution_status": "completed"}
 
     async def medical_rag_agent(state: WorkflowState) -> dict[str, Any]:
@@ -198,13 +199,14 @@ async def execute_workflow(*, task: str, message: str | None, conversation_id: s
                            user: User, session: AsyncSession, checkpointer=None,
                            chat_options: dict[str, Any] | None = None,
                            service_token: str | None = None,
+                           progress_callback=None,
                            corpus: str = "all") -> dict[str, Any]:
     normalized_task, _ = resolve_agent(task, user.role, user.is_doctor)
     if normalized_task in {"CHAT", "RAG", "CLINICAL_ANALYSIS"} and not message:
         raise HTTPException(400, f"message is required for {normalized_task}")
     if normalized_task == "CLINICAL_ANALYSIS" and patient_id is None:
         raise HTTPException(400, "patient_id is required for CLINICAL_ANALYSIS")
-    workflow = create_workflow(user, session, checkpointer, service_token)
+    workflow = create_workflow(user, session, checkpointer, service_token, progress_callback)
     options = chat_options or {}
     initial_state: WorkflowState = {
         "task": normalized_task,

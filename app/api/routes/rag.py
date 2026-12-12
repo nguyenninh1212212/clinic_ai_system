@@ -1,6 +1,6 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from uuid import UUID
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_user
@@ -9,7 +9,7 @@ from app.db.models import Document, KnowledgeBase, User
 from app.db.session import get_session
 from app.modules.rag import deduplicate_sources, query_rag
 from app.modules.documents import upload_document
-from app.modules.authorization import get_authorized_document
+from app.modules.authorization import can_manage_knowledge_base, get_authorized_document
 from app.providers.ai import provider
 from app.infrastructure.storage import storage
 from app.infrastructure.cache import invalidate, invalidate_rag_corpus
@@ -36,14 +36,19 @@ async def rag_query(body: RagRequest, user: User = Depends(current_user),
 @router.post("/knowledge-bases", status_code=201)
 async def create_knowledge_base(body: KnowledgeBaseCreate, user: User = Depends(current_user),
                                 session: AsyncSession = Depends(get_session)):
-    is_doctor = user.role == "STAFF" and user.staff_category == "DOCTOR"
-    if not is_doctor and user.role != "ADMIN":
-        raise HTTPException(403, "Only doctors and admins can create knowledge bases")
-    allowed = {"PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"}
-    if body.visibility not in allowed or (is_doctor and body.visibility not in {"DOCTOR_INTERNAL"}):
+    is_admin = user.role in {"ADMIN", "SUPER_ADMIN"}
+    if user.is_doctor:
+        allowed = {"DOCTOR_INTERNAL"}
+    elif is_admin:
+        allowed = {"PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL", "STAFF_INTERNAL"}
+    elif user.role in {"STAFF", "MANAGER"}:
+        allowed = {"STAFF_INTERNAL"}
+    else:
+        raise HTTPException(403, "Knowledge-base creation is not enabled for this role")
+    if body.visibility not in allowed:
         raise HTTPException(400, "Invalid or unauthorized knowledge-base visibility")
     name = body.name.strip()
-    owner_id = None if body.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} else user.id
+    owner_id = None if is_admin and body.visibility in {"PUBLIC", "APPROVED", "HOSPITAL"} else user.id
     duplicate = select(KnowledgeBase).where(
         func.lower(KnowledgeBase.name) == name.lower(), KnowledgeBase.visibility == body.visibility)
     duplicate = duplicate.where(KnowledgeBase.owner_id.is_(None) if owner_id is None
@@ -65,20 +70,21 @@ async def list_knowledge_bases(page: int = Query(default=1, ge=1), limit: int = 
                                user: User = Depends(current_user), session: AsyncSession = Depends(get_session)):
     if user.role == "PATIENT":
         allowed = ["PUBLIC", "APPROVED"]
-    elif user.role == "STAFF" and user.staff_category == "DOCTOR":
+    elif user.is_doctor:
         allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]
+    elif user.role in {"STAFF", "MANAGER"}:
+        allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "STAFF_INTERNAL"]
     else:
-        allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL"]
+        allowed = ["PUBLIC", "APPROVED", "HOSPITAL", "DOCTOR_INTERNAL", "STAFF_INTERNAL"]
     stmt = select(KnowledgeBase).where(KnowledgeBase.visibility.in_(allowed))
     count_stmt = select(func.count(KnowledgeBase.id)).where(KnowledgeBase.visibility.in_(allowed))
-    if user.role != "ADMIN":
-        stmt = stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
-        count_stmt = count_stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
+    stmt = stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
+    count_stmt = count_stmt.where((KnowledgeBase.owner_id.is_(None)) | (KnowledgeBase.owner_id == user.id))
     total = await session.scalar(count_stmt) or 0
     rows = (await session.scalars(stmt.order_by(KnowledgeBase.name, KnowledgeBase.id)
                                   .offset((page - 1) * limit).limit(limit))).all()
     return {"success": True, "data": [{"id": str(k.id), "name": k.name, "visibility": k.visibility,
-            "can_manage": user.role == "ADMIN" or k.owner_id == user.id} for k in rows],
+            "can_manage": can_manage_knowledge_base(user, k)} for k in rows],
             "metadata": {"pagination": {"page": page, "limit": limit, "total": total,
                          "totalPages": (total + limit - 1) // limit}}}
 
@@ -87,11 +93,15 @@ async def list_knowledge_bases(page: int = Query(default=1, ge=1), limit: int = 
 async def list_knowledge_documents(knowledge_base_id: UUID, user: User = Depends(current_user),
                                   session: AsyncSession = Depends(get_session)):
     kb = await session.get(KnowledgeBase, knowledge_base_id)
-    if not kb or (user.role != "ADMIN" and kb.owner_id not in {None, user.id}):
+    if not kb or (kb.owner_id is not None and kb.owner_id != user.id):
         raise HTTPException(404, "Knowledge base not found")
     if user.role == "PATIENT" and kb.visibility not in {"PUBLIC", "APPROVED"}:
         raise HTTPException(404, "Knowledge base not found")
-    if user.is_doctor and kb.visibility == "DOCTOR_INTERNAL" and kb.owner_id != user.id:
+    if kb.visibility == "DOCTOR_INTERNAL" and not (
+        kb.owner_id == user.id and (user.is_doctor or user.role in {"ADMIN", "SUPER_ADMIN"})
+    ):
+        raise HTTPException(404, "Knowledge base not found")
+    if kb.visibility == "STAFF_INTERNAL" and kb.owner_id != user.id:
         raise HTTPException(404, "Knowledge base not found")
     rows = (await session.execute(select(Document.id, Document.filename, Document.status,
                                         Document.document_type, Document.created_at)
@@ -107,7 +117,7 @@ async def ingest_knowledge_document(knowledge_base_id: UUID, background_tasks: B
                                     file: UploadFile = File(...), user: User = Depends(current_user),
                                     session: AsyncSession = Depends(get_session)):
     kb = await session.get(KnowledgeBase, knowledge_base_id)
-    if not kb or (user.role != "ADMIN" and kb.owner_id != user.id):
+    if not kb or not can_manage_knowledge_base(user, kb):
         raise HTTPException(404, "Knowledge base not found")
     return await upload_document(background_tasks, file, knowledge_base_id=kb.id,
                                  user=user, session=session)
@@ -118,7 +128,7 @@ async def delete_knowledge_document(knowledge_base_id: UUID, document_id: UUID,
                                     user: User = Depends(current_user),
                                     session: AsyncSession = Depends(get_session)):
     kb = await session.get(KnowledgeBase, knowledge_base_id)
-    if not kb or (user.role != "ADMIN" and kb.owner_id != user.id):
+    if not kb or not can_manage_knowledge_base(user, kb):
         raise HTTPException(404, "Knowledge base not found")
     document = await session.scalar(select(Document).where(
         Document.id == document_id, Document.knowledge_base_id == kb.id))
@@ -141,7 +151,11 @@ async def delete_knowledge_bases(body: KnowledgeBaseBulkDelete, user: User = Dep
                                  session: AsyncSession = Depends(get_session)):
     ids = list(dict.fromkeys(body.ids))
     stmt = select(KnowledgeBase).where(KnowledgeBase.id.in_(ids))
-    if user.role != "ADMIN":
+    if user.role in {"ADMIN", "SUPER_ADMIN"}:
+        stmt = stmt.where(or_(KnowledgeBase.owner_id == user.id,
+                              and_(KnowledgeBase.owner_id.is_(None),
+                                   KnowledgeBase.visibility.in_(["PUBLIC", "APPROVED", "HOSPITAL"]))))
+    else:
         stmt = stmt.where(KnowledgeBase.owner_id == user.id)
     rows = list((await session.scalars(stmt)).all())
     if len(rows) != len(ids):
@@ -157,7 +171,7 @@ async def delete_knowledge_bases(body: KnowledgeBaseBulkDelete, user: User = Dep
 async def delete_knowledge_base(knowledge_base_id: UUID, user: User = Depends(current_user),
                                session: AsyncSession = Depends(get_session)):
     kb = await session.get(KnowledgeBase, knowledge_base_id)
-    if not kb or (user.role != "ADMIN" and kb.owner_id != user.id):
+    if not kb or not can_manage_knowledge_base(user, kb):
         raise HTTPException(404, "Knowledge base not found")
     await session.delete(kb)
     await session.commit()

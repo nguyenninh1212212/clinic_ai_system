@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr = Field(default=SecretStr("development-only-change-me-before-deployment"))
     jwt_expiry_minutes: int = 30
     user_sync_secret: SecretStr | None = None
+    workflow_progress_callback_url: str = ""
     doctor_invite_code: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     openai_base_url: str = "https://api.openai.com/v1"
@@ -34,6 +35,7 @@ class Settings(BaseSettings):
     embedding_provider: Literal["cloud", "openai", "local", "bge_m3"] = "cloud"
     local_embedding_model: str = "BAAI/bge-m3"
     reranker_model: str = ""
+    hf_home: str = "./.cache/huggingface"
     upload_directory: str = "./data/uploads"
     max_upload_bytes: int = 20 * 1024 * 1024
     tesseract_cmd: str = "tesseract"
