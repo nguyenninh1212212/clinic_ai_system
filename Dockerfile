@@ -39,7 +39,7 @@ RUN groupadd --system app \
 
 USER app
 
-EXPOSE 8000
+EXPOSE 8002
 
-# Compose can override this for the worker and migration containers.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Start the API and worker together in the default container.
+CMD ["python", "scripts/container_entrypoint.py"]

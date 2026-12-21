@@ -1,0 +1,115 @@
+
+stages:
+  - build
+  # - test
+  - push
+  - ssh
+  - deploy
+
+
+build:
+  stage: build
+  tags:
+    - gitlab-server
+  script:
+    - echo "Building Docker image..."
+    - docker build --no-cache -t "$IMAGE_NAME:$IMAGE_TAG" .
+    - docker image inspect "$IMAGE_NAME:$IMAGE_TAG"
+    - echo "Build completed successfully."
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# test:
+#   stage: test
+#   tags:
+#     - gitlab-server
+#   script:
+#     - echo "Testing Docker image..."
+#     - docker image inspect "$IMAGE_NAME:$IMAGE_TAG"
+#     - docker rm -f clinic_test 2>/dev/null || true
+#     - docker run -d --name clinic_test -p 3002:3001 "$IMAGE_NAME:$IMAGE_TAG"
+#     - |
+#       for i in $(seq 1 30); do
+#         if curl -fsS http://localhost:3002/ > /dev/null; then
+#           echo "Docker container is healthy"
+#           exit 0
+#         fi
+#         sleep 2
+#       done
+
+#       echo "Container health check failed!"
+#       docker logs clinic_test
+#       exit 1
+#   after_script:
+#     - docker rm -f clinic_test 2>/dev/null || true
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+
+push:
+  stage: push
+  tags:
+    - gitlab-server
+  before_script:
+    - echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+  script:
+    - docker push "$IMAGE_NAME:$IMAGE_TAG"
+    - echo "Push completed successfully."
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+ssh:
+  stage: ssh
+  tags:
+    - gitlab-server
+  before_script:
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - chmod 600 "$SSH_PRIVATE_KEY"
+    - sed -i 's/\r$//' "$SSH_PRIVATE_KEY"
+    - printf '\n' >> "$SSH_PRIVATE_KEY"
+    - cp "$SSH_KNOWN_HOSTS" ~/.ssh/known_hosts
+    - chmod 600 ~/.ssh/known_hosts
+  script:
+    - echo "Checking SSH private key..."
+    - ssh-keygen -y -f "$SSH_PRIVATE_KEY" > /dev/null
+    - echo "Private key is valid"
+    - |
+      ssh -i "$SSH_PRIVATE_KEY" \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+        -o BatchMode=yes \
+        "$VPS_USER@$VPS_HOST" "whoami"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+deploy:
+  stage: deploy
+  tags:
+    - gitlab-server
+  before_script:
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - chmod 600 "$SSH_PRIVATE_KEY"
+    - sed -i 's/\r$//' "$SSH_PRIVATE_KEY"
+    - printf '\n' >> "$SSH_PRIVATE_KEY"
+    - cp "$SSH_KNOWN_HOSTS" ~/.ssh/known_hosts
+    - chmod 600 ~/.ssh/known_hosts
+  script:
+    - echo "Deploying $IMAGE_NAME:$IMAGE_TAG"
+    - |
+      ssh -i "$SSH_PRIVATE_KEY" \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+        -o BatchMode=yes \
+        "$VPS_USER@$VPS_HOST" " 
+          cd /clinic/clinic_system_ai &&
+          export IMAGE_TAG='$IMAGE_TAG' &&
+          docker compose pull &&
+          docker compose up -d &&
+          docker compose ps
+          echo 'Deployment successful!'
+        "
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
