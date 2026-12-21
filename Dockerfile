@@ -41,5 +41,5 @@ USER app
 
 EXPOSE 8002
 
-# Start the API and worker together in the default container.
+# Compose can override this for the worker and migration containers.
 CMD ["python", "scripts/container_entrypoint.py"]
